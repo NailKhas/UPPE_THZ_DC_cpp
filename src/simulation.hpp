@@ -7,11 +7,17 @@
 
 #include "constants.hpp"
 #include "kw_output.hpp"
+#include "radial_adaptation.hpp"
 
 namespace uppe {
 
 struct RunConfig {
   Sizes sizes;
+  std::optional<double> thz_start_cm;  // absent = optical survey
+  std::filesystem::path seed_path;     // optical checkpoint at the start of the THz interval
+  double max_dz_cm = 0.1;
+  RadialAdaptationConfig radial;
+  std::filesystem::path radial_plan_path;  // optical-survey/res/radial.dat; fixes the compact THz-stage optical grid
   std::optional<double> z_max_cm;  // stop once z*Ldifr >= z_max_cm; empty = run until killed (as Fortran)
   long long max_steps = -1;         // stop after this many z steps in total (resumed runs included); < 0 = no limit
   std::filesystem::path data_dir = ".";  // N2.dat, O2.dat

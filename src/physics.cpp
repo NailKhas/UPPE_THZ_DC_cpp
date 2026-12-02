@@ -19,8 +19,8 @@ Physics make_physics() {
   p.RKer = c::n2 * p.I0 * 4. / 3;
   p.RDru = 2 * c::pi * sq(c::el) * c::N0 * sq(c::t0) / c::me;
   p.ROhm = c::cL * static_cast<double>(1.6e-19f) * c::N0 / 4. / p.I0;
-  p.P_Pcr = p.I0 * sq(c::a0) * c::pi * 8 * c::pi * c::n2 / (3.77f * sq(c::lmbd0));
-  p.zself = 0.367f * c::k0 * c::a0 * c::a0 / std::sqrt(sq(std::sqrt(p.P_Pcr) - 0.852f) - 0.0219f);
+  p.P_Pcr = p.I0 * sq(c::a00) * c::pi * 8 * c::pi * c::n2 / (3.77f * sq(c::lmbd0));
+  p.zself = 0.367f * c::k0 * c::a00 * c::a00 / std::sqrt(sq(std::sqrt(p.P_Pcr) - 0.852f) - 0.0219f);
   return p;
 }
 
@@ -37,6 +37,8 @@ double dc_field_kV(double z_cm) {
     return c::dc_sg_amp * std::exp(-std::pow(std::abs(d / c::dc_width), c::dc_sg_order));
   } else if constexpr (c::dc_profile == 3) {
     return c::dc_sin_amp * std::sin(z_cm * 2.0 * c::dc_sin_pi * c::dc_sin_cycles / c::dc_sin_span);
+  } else if constexpr (c::dc_profile == 5) {
+    return c::dc_sz_amp * std::sin((z_cm - c::dc_sz_z0) * 2.0 * c::dc_sin_pi * c::dc_sz_cycles / c::dc_sz_span);
   } else {
     return (z_cm < c::dc_win_begin || z_cm >= c::dc_win_end) ? 0.0 : static_cast<double>(4.f / 0.4f);
   }
@@ -101,6 +103,9 @@ void write_params(const Physics& ph, double ng, double d2kdw2, int nthreads, con
     else if constexpr (c::dc_profile == 4)
       std::snprintf(profile, sizeof profile, "DC field = %g kV/cm for %g <= z < %g cm, 0 elsewhere",
                     static_cast<double>(4.f / 0.4f), c::dc_win_begin, c::dc_win_end);
+    else if constexpr (c::dc_profile == 5)
+      std::snprintf(profile, sizeof profile, "DC field = %g*sin((z-%.17g)*2*pi*%g/%g) kV/cm in the selected THz interval",
+                    c::dc_sz_amp, c::dc_sz_z0, c::dc_sz_cycles, c::dc_sz_span);
     else
       std::snprintf(profile, sizeof profile, "DC field = %g*sin(z*2*pi*%g/%g) kV/cm", c::dc_sin_amp,
                     c::dc_sin_cycles, c::dc_sin_span);
@@ -120,6 +125,10 @@ void write_params(const Physics& ph, double ng, double d2kdw2, int nthreads, con
   file_value("n2      = ", c::n2, " cm^2/W");
   both("zself   = ", ph.zself, " cm");
   both("P/Pcr   = ", ph.P_Pcr, "");
+  both("FWHM intensity = ", 2*std::sqrt(std::log(2.0))*c::t0*1e15, " fs");
+  both("Optical reference radius = ", c::Rmax*c::a0*10, " mm");
+  both("Optical dt = ", tf.dt*c::t0*1e15, " fs");
+  both("THz window = ", (c::tmax_THz-c::tmin_THz)*c::t0*1e12, " ps");
   file_line("Paralleled:");
   const float memory = 1.f * sizes.nR_THz * tf.ntT * 16 + 1.f * sizes.nR_opt * tf.ntO * 16;
   std::printf(" Paralleling by %d\n", nthreads);

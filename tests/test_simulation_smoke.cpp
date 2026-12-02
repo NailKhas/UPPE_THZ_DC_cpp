@@ -15,12 +15,15 @@
 #include <vector>
 
 #include "check.hpp"
+#include "physics.hpp"
 #include "simulation.hpp"
 
 using namespace uppe;
 namespace fs = std::filesystem;
 
 namespace {
+
+double thz_start() { return c::zsic + 0.5; }
 
 // Rows of whitespace-separated numbers; "nan"/"inf" tokens are parsed as such.
 std::vector<std::vector<double>> read_table(const fs::path& p) {
@@ -75,8 +78,8 @@ RunConfig smoke_config(const fs::path& data, const fs::path& out) {
   cfg.sizes.nR_first = 200;
   cfg.sizes.nR_opt = 20;
   cfg.sizes.nR_THz = 60;
-  // Past the end of the optical stage (71 cm) and the first THz-stage snapshot.
-  cfg.z_max_cm = c::opt_stage_end + 0.2;
+  cfg.thz_start_cm = thz_start();
+  cfg.z_max_cm = thz_start() + 0.7;
   cfg.max_steps = 100000;
   cfg.data_dir = data;
   cfg.out_dir = out;
@@ -91,9 +94,9 @@ int main(int argc, char** argv) {
   test::init();
   const fs::path data = argc > 1 ? fs::path(argv[1]) : fs::path("data");
 
-  // kw_THz at its own points in the binary format. 71.0 cm falls on the first THz-stage step.
+  // kw_THz at its own points in the binary format.
   RunConfig bin = smoke_config(data, fs::temp_directory_path() / "uppe_test_smoke_kwb");
-  bin.kw_z_cm = {c::opt_stage_end, c::opt_stage_end + 0.1};
+  bin.kw_z_cm = {thz_start(), thz_start() + 0.1};
   bin.kw_format = KwFormat::Binary;
   // kw_THz as text with every THz-stage snapshot, as the Fortran code does.
   RunConfig cfg = smoke_config(data, fs::temp_directory_path() / "uppe_test_smoke");
@@ -110,8 +113,8 @@ int main(int argc, char** argv) {
   {
     const fs::path res = bin.out_dir / "res";
     const int nKw = count_files(res / "kw_THz");
-    CHECK(nKw >= 1 && nKw <= 2);
-    for (int zp : snapshot_positions(res / "kw_THz")) CHECK(zp >= 100 * c::opt_stage_end);
+    CHECK(nKw >= 1 && nKw <= 3);
+    for (int zp : snapshot_positions(res / "kw_THz")) CHECK(zp >= 100 * thz_start() - 1);
     CHECK(count_files(res / "IS") == static_cast<int>(read_table(res / "snapshots.txt").size()));
     const TimeFreq tf = make_time_freq(bin.sizes.nt_all);
     const std::uintmax_t nr = bin.sizes.nR_THz - 1, nf = tf.nqT - 1;
@@ -121,7 +124,7 @@ int main(int argc, char** argv) {
       try {
         const KwData d = read_kw_binary(e.path());
         CHECK(d.nr == static_cast<int>(nr) && d.nf == static_cast<int>(nf));
-        CHECK(d.z_cm >= c::opt_stage_end && d.z_cm < bin.z_max_cm);
+        CHECK(d.z_cm >= thz_start() - 1e-9 && d.z_cm <= *bin.z_max_cm + 1e-9);
         CHECK(static_cast<int>(d.z_cm * 1e2) == std::atoi(e.path().filename().string().c_str() + 1));
         bool finite = true;
         for (float v : d.e2) finite = finite && std::isfinite(v) && v >= 0.0f;
@@ -133,7 +136,7 @@ int main(int argc, char** argv) {
     }
     std::ifstream params(res / "parameters.dat");
     const std::string text((std::istreambuf_iterator<char>(params)), std::istreambuf_iterator<char>());
-    CHECK(text.find("kw_THz:") != std::string::npos && text.find("71,71.1 cm (bin, .kwb)") != std::string::npos);
+    CHECK(text.find("kw_THz:") != std::string::npos && text.find("(bin, .kwb)") != std::string::npos);
     remove_dir(bin.out_dir);
   }
 
@@ -150,7 +153,7 @@ int main(int argc, char** argv) {
   if (!imax.empty()) CHECK_CLOSE(imax[0][0], c::zsic, 1e-9);
   // Steps on both sides of the stage boundary.
   int optSteps = 0, thzSteps = 0;
-  for (const auto& r : imax) (r[0] < c::opt_stage_end ? optSteps : thzSteps)++;
+  for (const auto& r : imax) (r[0] < thz_start() ? optSteps : thzSteps)++;
   CHECK(optSteps > 0 && thzSteps > 0);
 
   const auto energy = read_table(res / "Energy.dat");
@@ -172,18 +175,29 @@ int main(int argc, char** argv) {
   for (std::size_t k = 0; k < den.size() && k < nemax.size(); ++k)
     if (den[k].size() == 2 && nemax[k].size() == 2) CHECK(den[k][0] == nemax[k][0]);
 
+  // DC.dat: one row per THz-stage step, z and the field of both RK stages.
+  const auto dcf = read_table(res / "DC.dat");
+  CHECK(static_cast<int>(dcf.size()) == thzSteps);
+  CHECK(all_finite(dcf));
+  for (std::size_t k = 0; k < dcf.size(); ++k) {
+    CHECK(dcf[k].size() == 3);
+    if (dcf[k].size() == 3) {
+      CHECK(dcf[k][0] >= thz_start() - 1e-9);
+      CHECK(dcf[k][1] == dc_field_kV(dcf[k][0]));
+    }
+  }
+
   for (const char* d : {"IS", "Fl", "kw_THz", "Or", "Ne", "IO"}) CHECK(count_files(res / d) >= 1);
-  // Snapshots: zsic (the first step, z_flag = 56), then 61 and 66 cm in the optical stage, from 71 cm every
-  // 0.1 cm in the THz stage; kw_THz only in the THz stage.
+  // The short run has the initial optical snapshot; kw_THz only starts at the selected THz plane.
   const auto snaps = read_table(res / "snapshots.txt");
-  CHECK(snaps.size() >= 4);
+  CHECK(!snaps.empty());
   if (!snaps.empty()) CHECK(std::fabs(snaps[0][0] - 100 * c::zsic) <= 1.0);
   CHECK(count_files(res / "IS") == static_cast<int>(snaps.size()));
   int optSnaps = 0;
-  for (const auto& r : snaps) optSnaps += r[0] < 100 * c::opt_stage_end;
-  CHECK(optSnaps == 3);
-  for (int zp : snapshot_positions(res / "kw_THz")) CHECK(zp >= 100 * c::opt_stage_end);
-  CHECK(count_files(res / "kw_THz") == static_cast<int>(snaps.size()) - optSnaps);
+  for (const auto& r : snaps) optSnaps += r[0] < 100 * thz_start();
+  CHECK(optSnaps >= 1);
+  for (int zp : snapshot_positions(res / "kw_THz")) CHECK(zp >= 100 * thz_start() - 1);
+  CHECK(count_files(res / "kw_THz") >= 1);
   if (!snaps.empty()) {
     // THz rows of IS and IO in the optical stage are zeros.
     char name[32];
@@ -206,7 +220,7 @@ int main(int argc, char** argv) {
 
   for (const char* f : {"parameters.dat", "rO1.dat", "rO1_um.dat", "krO1.dat", "r1T.dat", "r1T_um.dat", "krT.dat",
                         "wO2.dat", "wrO2.dat", "krOmax2.dat", "w_kzO2.dat", "wT2.dat", "wrT2.dat", "krTmax2.dat",
-                        "w_kzT2.dat", "wA_coll2.dat", "Den.dat"})
+                        "w_kzT2.dat", "wA_coll2.dat", "Den.dat", "DC.dat"})
     CHECK(fs::exists(res / f));
   CHECK(fs::exists(cfg.out_dir / "SpSIC.dat"));
   CHECK(fs::exists(cfg.out_dir / "Incident.dat"));

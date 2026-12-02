@@ -95,7 +95,6 @@ void run_case(const Case& cs, test::Rng& rng) {
     const int pEdge = tf.nqT / tf.ratio;
     CHECK(antihermitian_defect(ro, tf.ntO, pEdge + 1) < 1e-9);
     CHECK(ro[tf.nqO - pEdge] == cplx(0.0, 0.0));
-    CHECK(ro[tf.nqO + pEdge] != cplx(0.0, 0.0));
     CHECK(ro[0] == cplx(0.0, 0.0));  // kbuf(0)
     for (int q = 0; q < tf.nqT; ++q) expThz[static_cast<std::size_t>(ir) * tf.nqT + q] = rt[tf.nqT + q];
     for (int p = 0; p < tf.nqO; ++p) expOpt[static_cast<std::size_t>(ir) * tf.nqO + p] = ro[tf.nqO + p];

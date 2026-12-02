@@ -123,7 +123,7 @@ int main() {
   test::Rng rng;
 
   const TimeFreq tf = make_time_freq(4096);
-  CHECK(tf.ntO == 64 && tf.ntT == 128);
+  CHECK(tf.ntO == 32 && tf.ntT == 128);
   const std::vector<double> roots = bessel_j0_roots(40);
   const double vg = 1.0003;
   const double dz = 0.037;

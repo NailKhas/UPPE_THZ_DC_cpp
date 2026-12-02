@@ -1,8 +1,11 @@
 /build/
+/tools/viewer/build/
+/dist/
 /out/
 /.vs/
 /.vscode/
 CMakeUserPresets.json
+__pycache__/
 
 # Simulation output when run from the repository root
 /res/

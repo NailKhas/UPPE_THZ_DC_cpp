@@ -44,6 +44,7 @@ on:
           - SIGMOID_WINDOW
           - SUPERGAUSS
           - SINE
+          - SINE_Z0
           - CONST
         default: WINDOW
       tag:
@@ -248,6 +249,7 @@ jobs:
             run/res/Nemax.dat
             run/res/Energy.dat
             run/res/Den.dat
+            run/res/DC.dat
           if-no-files-found: error
           retention-days: 7
           compression-level: 1

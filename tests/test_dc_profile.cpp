@@ -84,6 +84,21 @@ int main() {
     CHECK(dc_field_kV(static_cast<double>(76.1f)) == 0.0);
     CHECK(dc_field_kV(std::nextafter(static_cast<double>(76.1f), 0.0)) == 10.0);
     for (double z : {56.25, 71.0, 76.0, 76.1}) CHECK(dc_field(ph, z) == dc_field_kV(z) * ph.DC_norm);
+  } else if constexpr (c::dc_profile == 5) {
+    CHECK(dc_field_kV(c::dc_sz_z0) == 0.0);
+    // Full period 5 cm, amplitude 15 kV/cm, opposite sign after half-period.
+    const double period = c::dc_sz_span / c::dc_sz_cycles;
+    CHECK(period == 5.0);
+    CHECK_CLOSE(dc_field_kV(c::dc_sz_z0 + period / 4), c::dc_sz_amp, 1e-12);
+    CHECK_CLOSE(dc_field_kV(c::dc_sz_z0 + 3 * period / 4), -c::dc_sz_amp, 1e-12);
+    for (double z = 60.0; z < 120.0; z += 0.013) {
+      const double v = dc_field_kV(z);
+      CHECK(std::fabs(v) <= c::dc_sz_amp + 1e-13);
+      CHECK_CLOSE(dc_field_kV(z + period), v, 1e-10);
+      CHECK_CLOSE(dc_field_kV(z + 0.5 * period), -v, 1e-10);
+    }
+    for (double z : {60.0, 71.0, 90.0, 119.0})
+      CHECK(dc_field(ph, z) == dc_field_kV(z) * ph.DC_norm);
   } else {
     for (const Point& p : kWindow) CHECK_CLOSE(dc_field_kV(p.z_cm), p.kV, 1e-13 * std::max(1.0, std::fabs(p.kV)));
     CHECK(dc_field_kV(c::dc_z0) == 0.0);

@@ -32,8 +32,8 @@ uppe_double_literal(UPPE_ZSIC_CM _uppe_zsic_literal)
 message(STATUS "Focal distance: ${UPPE_FOCUS_CM} cm, start distance zsic: ${UPPE_ZSIC_CM} cm")
 
 set(UPPE_DC_PROFILE "WINDOW" CACHE STRING
-    "External DC field along z: WINDOW (10 kV/cm for 71 <= z < 76.1 cm), CONST (10 kV/cm), SIGMOID_WINDOW, SUPERGAUSS or SINE")
-set_property(CACHE UPPE_DC_PROFILE PROPERTY STRINGS WINDOW CONST SIGMOID_WINDOW SUPERGAUSS SINE)
+    "External DC field along z: WINDOW (10 kV/cm for 71 <= z < 76.1 cm), CONST (10 kV/cm), SIGMOID_WINDOW, SUPERGAUSS, SINE or SINE_Z0")
+set_property(CACHE UPPE_DC_PROFILE PROPERTY STRINGS WINDOW CONST SIGMOID_WINDOW SUPERGAUSS SINE SINE_Z0)
 if(UPPE_DC_PROFILE STREQUAL "WINDOW")
   set(_uppe_dc_profile_id 4)
 elseif(UPPE_DC_PROFILE STREQUAL "CONST")
@@ -44,14 +44,17 @@ elseif(UPPE_DC_PROFILE STREQUAL "SUPERGAUSS")
   set(_uppe_dc_profile_id 2)
 elseif(UPPE_DC_PROFILE STREQUAL "SINE")
   set(_uppe_dc_profile_id 3)
+elseif(UPPE_DC_PROFILE STREQUAL "SINE_Z0")
+  set(_uppe_dc_profile_id 5)
 else()
-  message(FATAL_ERROR "Unknown UPPE_DC_PROFILE '${UPPE_DC_PROFILE}' (use WINDOW, CONST, SIGMOID_WINDOW, SUPERGAUSS or SINE)")
+  message(FATAL_ERROR "Unknown UPPE_DC_PROFILE '${UPPE_DC_PROFILE}' (use WINDOW, CONST, SIGMOID_WINDOW, SUPERGAUSS, SINE or SINE_Z0)")
 endif()
 message(STATUS "External DC field profile: ${UPPE_DC_PROFILE}")
 
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 
 add_library(uppe_core STATIC
+  src/affinity.cpp
   src/blas.cpp
   src/checkpoint.cpp
   src/fft.cpp
@@ -63,12 +66,17 @@ add_library(uppe_core STATIC
   src/output.cpp
   src/physics.cpp
   src/propagation.cpp
+  src/radial_adaptation.cpp
   src/simulation.cpp
 )
 target_include_directories(uppe_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(uppe_core PUBLIC OpenMP::OpenMP_CXX)
 target_compile_definitions(uppe_core PUBLIC UPPE_FOCUS_CM=${_uppe_focus_literal} UPPE_ZSIC_CM=${_uppe_zsic_literal}
                                              UPPE_DC_PROFILE=${_uppe_dc_profile_id})
+# The program has to run on Windows Server 2012 R2 (Windows 8.1): the Windows headers hide newer APIs.
+if(WIN32)
+  target_compile_definitions(uppe_core PUBLIC _WIN32_WINNT=0x0603 WINVER=0x0603)
+endif()
 
 # The port follows the Fortran operation order and IEEE semantics, so value-changing
 # floating-point optimizations (-ffast-math, /fp:fast, icx default -fp-model=fast) must stay off.

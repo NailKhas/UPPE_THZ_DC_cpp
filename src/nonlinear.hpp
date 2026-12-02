@@ -37,6 +37,8 @@ struct NonlinearInputs {
   double dc = 0.0;              // external DC field at the z of this RK stage, dc_field(ph, z_cm)
   cplx* k_opt = nullptr;        // out: k(w,r), [nr][nqO]
   cplx* k_thz = nullptr;        // out: k_THz(w,r), [nr][nqT]; unused by nonlinear_response_opt
+  const double* radial_weight = nullptr;  // 2*pi*N0*r*dr, cm^-1
+  std::vector<std::vector<double>>* front = nullptr;  // per thread, optical ionization increment vs time
   double* ne_max = nullptr;     // in/out: Ne_max(r), updated with max
 };
 

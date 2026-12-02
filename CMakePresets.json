@@ -29,6 +29,23 @@
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
     },
     {
+      "name": "win2012-msvc",
+      "inherits": "base",
+      "displayName": "Windows Server 2012 R2 target: MSVC, static MKL and CRT, DC profile SINE_Z0 (Ninja)",
+      "generator": "Ninja",
+      "cacheVariables": {
+        "UPPE_BACKEND": "MKL",
+        "CMAKE_CXX_COMPILER": "cl",
+        "UPPE_DC_PROFILE": "SINE_Z0",
+        "UPPE_NATIVE": "ON",
+        "MKL_LINK": "static",
+        "MKL_THREADING": "sequential",
+        "MKL_INTERFACE": "lp64",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded"
+      },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
       "name": "mkl-linux",
       "inherits": "base",
       "displayName": "Linux: system compiler + MKL",
@@ -47,12 +64,14 @@
   "buildPresets": [
     { "name": "mkl-windows-icx", "configurePreset": "mkl-windows-icx" },
     { "name": "mkl-windows-msvc", "configurePreset": "mkl-windows-msvc", "configuration": "Release" },
+    { "name": "win2012-msvc", "configurePreset": "win2012-msvc" },
     { "name": "mkl-linux", "configurePreset": "mkl-linux" },
     { "name": "fftw-openblas", "configurePreset": "fftw-openblas" }
   ],
   "testPresets": [
     { "name": "mkl-windows-icx", "configurePreset": "mkl-windows-icx", "output": { "outputOnFailure": true } },
     { "name": "mkl-windows-msvc", "configurePreset": "mkl-windows-msvc", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "win2012-msvc", "configurePreset": "win2012-msvc", "output": { "outputOnFailure": true } },
     { "name": "mkl-linux", "configurePreset": "mkl-linux", "output": { "outputOnFailure": true } },
     { "name": "fftw-openblas", "configurePreset": "fftw-openblas", "output": { "outputOnFailure": true } }
   ]

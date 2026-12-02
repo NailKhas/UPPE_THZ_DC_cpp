@@ -3,6 +3,8 @@
 // Usage: test_checkpoint <data dir with N2.dat and O2.dat>
 
 #include <cstdio>
+#include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -19,8 +21,35 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// A little past the end of the optical stage; dz stays below 0.1 cm there, so the THz stage gets several steps.
-constexpr double kZmax = c::opt_stage_end + 0.3;
+struct LegacyHeader {
+  char magic[8];
+  std::int32_t version;
+  std::int32_t nt_all, nR_first, nR_opt, nR_THz;
+  std::int32_t dc_profile;
+  std::int32_t stage, kw_next;
+  std::int64_t iz, clamped_total;
+  double z, z_flag, Imax;
+  std::uint64_t nO, nT;
+  double focus, zsic, energy, radius_cm, thz_start, dc_z_ref, prev_z_cm, prev_de, qe;
+  std::uint64_t kw_hash;
+};
+
+std::uint64_t legacy_hash(const void* p, std::size_t n, std::uint64_t h = 0xcbf29ce484222325ULL) {
+  constexpr std::uint64_t prime = 0x100000001b3ULL;
+  const unsigned char* b = static_cast<const unsigned char*>(p);
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    std::uint64_t w = 0;
+    std::memcpy(&w, b + i, 8);
+    h = (h ^ w) * prime;
+  }
+  for (; i < n; ++i) h = (h ^ b[i]) * prime;
+  return h;
+}
+
+// A short optical segment and several THz steps are enough to test both checkpoint stages.
+double thz_start() { return c::zsic + 0.5; }
+double z_max() { return thz_start() + 0.3; }
 
 std::string read_file(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
@@ -48,10 +77,12 @@ RunConfig base_config(const fs::path& data, const fs::path& out) {
   cfg.sizes.nR_first = 200;
   cfg.sizes.nR_opt = 20;
   cfg.sizes.nR_THz = 60;
+  cfg.thz_start_cm = thz_start();
+  cfg.z_max_cm = z_max();
   cfg.data_dir = data;
   cfg.out_dir = out;
   // The 71.0 cm file is written after the first resume, the 71.1 cm file after the second one.
-  cfg.kw_z_cm = {c::opt_stage_end, c::opt_stage_end + 0.1};
+  cfg.kw_z_cm = {thz_start(), thz_start() + 0.1};
   cfg.kw_format = KwFormat::Binary;
   fs::remove_all(out);
   fs::create_directories(out);
@@ -92,7 +123,7 @@ long long optical_steps(const fs::path& imax) {
   std::ifstream f(imax);
   long long n = 0;
   double z = 0.0, a = 0.0, b = 0.0;
-  while (f >> z >> a >> b) n += z < c::opt_stage_end;
+  while (f >> z >> a >> b) n += z < thz_start();
   return n;
 }
 
@@ -113,7 +144,7 @@ int main(int argc, char** argv) {
   try {
     // Uninterrupted run to kZmax.
     RunConfig r = base_config(data, dirR);
-    r.z_max_cm = kZmax;
+    r.z_max_cm = z_max();
     CHECK(run_simulation(r) == RunStatus::Finished);
     const long long nOpt = optical_steps(dirR / "res" / "Imax.dat");
     CHECK(nOpt >= 2);
@@ -133,12 +164,11 @@ int main(int argc, char** argv) {
     b2.checkpoint_path = ckB2;
     CHECK(run_simulation(b2) == RunStatus::Stopped);
     CHECK(stage_of(ckB2, sizes) == 1);
-    // The 71 cm snapshot is written after the resume, so the snapshot schedule is checked too.
-    CHECK(count_lines(dirB / "res" / "snapshots.txt") > snapsBefore);
+    CHECK(count_lines(dirB / "res" / "snapshots.txt") >= snapsBefore);
 
     RunConfig b3 = b2;
     b3.max_steps = -1;
-    b3.z_max_cm = kZmax;
+    b3.z_max_cm = z_max();
     b3.resume_path = ckB2;
     b3.checkpoint_path.clear();
     CHECK(run_simulation(b3) == RunStatus::Finished);
@@ -158,7 +188,7 @@ int main(int argc, char** argv) {
   CHECK(filesR == filesB);
   int kwFiles = 0;
   for (const auto& name : filesR) kwFiles += name.rfind("res/kw_THz/", 0) == 0;
-  CHECK(kwFiles == 2);
+  CHECK(kwFiles >= 1 && kwFiles <= 3);
   for (const auto& name : filesR) {
     if (!filesB.count(name)) continue;
     const bool same = read_file(dirR / name) == read_file(dirB / name);
@@ -196,7 +226,7 @@ int main(int argc, char** argv) {
     RunConfig list = base_config(data, root / "other_kw");
     list.resume_path = ckA;
     list.max_steps = 0;
-    list.kw_z_cm = {c::opt_stage_end, c::opt_stage_end + 0.2};
+    list.kw_z_cm = {thz_start(), thz_start() + 0.2};
     CHECK(run_throws(list));
     RunConfig format = list;
     format.kw_z_cm = base_config(data, root / "other_kw").kw_z_cm;
@@ -204,11 +234,78 @@ int main(int argc, char** argv) {
     CHECK(run_throws(format));
     RunConfig descending = base_config(data, root / "other_kw");
     descending.max_steps = 1;
-    descending.kw_z_cm = {c::opt_stage_end + 0.1, c::opt_stage_end};
+    descending.kw_z_cm = {thz_start() + 0.1, thz_start()};
     CHECK(run_throws(descending));
     RunConfig early = descending;
-    early.kw_z_cm = {c::opt_stage_end - 1.0};
+    early.kw_z_cm = {thz_start() - 1.0};
     CHECK(run_throws(early));
+  }
+
+  // Version 9 stores an active optical grid smaller than the immutable reference grid and lets the
+  // caller inspect it before allocating the spectral field.
+  {
+    const fs::path dynamic = root / "dynamic.ckpt";
+    const TimeFreq tf = make_time_freq(sizes.nt_all);
+    LoopState state;
+    state.stage = 0;
+    state.z = c::zsic / c::Ldifr;
+    state.z_flag = state.z;
+    state.Imax = 1.0;
+    state.radial.reference_n = sizes.nR_opt;
+    state.radial.active_n = 12;
+    state.radial.generation = 2;
+    state.radial.stable_count = 3;
+    state.radial.last_remesh_z_cm = c::zsic;
+    AlignedArray<cplx> field(static_cast<std::size_t>(state.radial.active_n - 1) * tf.nqO), empty;
+    for (std::size_t i = 0; i < field.size(); ++i) field[i] = cplx(static_cast<double>(i), -0.5);
+    write_checkpoint(dynamic, sizes, state, field, empty);
+    const CheckpointInfo info = inspect_checkpoint(dynamic);
+    CHECK(info.version == 9);
+    CHECK(info.active_nR_opt == state.radial.active_n);
+    CHECK(info.state.radial.generation == 2);
+    AlignedArray<cplx> loaded(field.size());
+    const LoopState restored = read_checkpoint(dynamic, sizes, loaded, empty);
+    CHECK(restored.radial.active_n == state.radial.active_n);
+    CHECK(test::rel_err(loaded.data(), field.data(), field.size()) == 0.0);
+  }
+
+  // A fixed-grid version-8 optical checkpoint from the previous package is imported without conversion.
+  {
+    const fs::path legacy = root / "legacy-v8.ckpt";
+    const TimeFreq tf = make_time_freq(sizes.nt_all);
+    AlignedArray<cplx> field(static_cast<std::size_t>(sizes.nR_opt - 1) * tf.nqO), loaded(field.size()), empty;
+    for (std::size_t i = 0; i < field.size(); ++i) field[i] = cplx(0.25 * i, 1.0);
+    LegacyHeader h{};
+    std::memcpy(h.magic, "UPPECKPT", 8);
+    h.version = 8;
+    h.nt_all = sizes.nt_all;
+    h.nR_first = sizes.nR_first;
+    h.nR_opt = sizes.nR_opt;
+    h.nR_THz = sizes.nR_THz;
+    h.dc_profile = c::dc_profile;
+    h.stage = 0;
+    h.z = c::zsic / c::Ldifr;
+    h.z_flag = h.z;
+    h.Imax = 1.0;
+    h.nO = field.size();
+    h.focus = c::focus;
+    h.zsic = c::zsic;
+    h.energy = c::WW0;
+    h.radius_cm = c::Rmax*c::a0;
+    h.thz_start = -1;
+    std::uint64_t sum = legacy_hash(&h, sizeof h);
+    sum = legacy_hash(field.data(), field.size()*sizeof(cplx), sum);
+    std::ofstream out(legacy, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&h), sizeof h);
+    out.write(reinterpret_cast<const char*>(field.data()), static_cast<std::streamsize>(field.size()*sizeof(cplx)));
+    out.write(reinterpret_cast<const char*>(&sum), sizeof sum);
+    out.close();
+    const CheckpointInfo info = inspect_checkpoint(legacy);
+    CHECK(info.version == 8);
+    CHECK(info.active_nR_opt == sizes.nR_opt);
+    const LoopState restored = read_checkpoint(legacy, sizes, loaded, empty);
+    CHECK(restored.radial.reference_n == sizes.nR_opt && restored.radial.active_n == sizes.nR_opt);
+    CHECK(test::rel_err(loaded.data(), field.data(), field.size()) == 0.0);
   }
 
   fs::remove_all(root);

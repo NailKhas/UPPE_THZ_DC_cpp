@@ -5,6 +5,7 @@
 
 #include "common.hpp"
 #include "constants.hpp"
+#include "radial_adaptation.hpp"
 
 namespace uppe {
 
@@ -17,9 +18,25 @@ struct LoopState {
   double z_flag = 0.0;
   double Imax = 0.0;
   int stage = 0;  // 0 = optical stage (z < c::opt_stage_end), 1 = THz stage
+  double thz_start = -1;
+  double dc_z_ref = 0;
+  double prev_z_cm = 0, prev_de = 0, qe = 0;
   int kw_next = 0;              // index of the next kw_THz target in RunConfig::kw_z_cm
   std::uint64_t kw_hash = 0;    // kw_schedule_hash of the kw_THz targets and format
+  RadialAdaptationState radial;
 };
+
+struct CheckpointInfo {
+  int version = 0;
+  Sizes sizes;
+  int active_nR_opt = 0;
+  std::uint64_t nO = 0, nT = 0;
+  LoopState state;
+};
+
+// Reads and validates the small header before the field arrays are allocated. Version 8 checkpoints are
+// imported as a fixed reference optical grid; newly written checkpoints use version 9.
+CheckpointInfo inspect_checkpoint(const std::filesystem::path& file);
 
 // Binary dump of the loop state and both fields. The file is written as <file>.tmp and then
 // renamed, so a write that is cut short never replaces a good checkpoint.

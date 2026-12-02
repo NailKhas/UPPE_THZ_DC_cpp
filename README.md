@@ -68,6 +68,27 @@ ctest --preset mkl-windows-msvc
 
 `setvars.bat` нужен и при запуске: он кладёт DLL MKL в `PATH`.
 
+### Windows Server 2012 R2: самодостаточный пакет f75-fast с `SINE_Z0`
+
+Пресет `win2012-msvc` собирает MSVC с `/MT` (статический CRT), статической MKL (`sequential`), `/arch:AVX2`,
+`_WIN32_WINNT=0x0603` и профилем `SINE_Z0`. Получившийся exe зависит только от `KERNEL32.dll` и `vcomp140.dll`
+(OpenMP-рантайм MSVC, сам зависит только от `KERNEL32.dll`). Все функции, которые exe импортирует, есть уже в Windows 7.
+
+```powershell
+$env:VSROOT = '<папка>\Microsoft Visual Studio'   # путь с кириллицей передается только через переменную
+cmd /c tools\build_win2012.bat                     # cmake --preset win2012-msvc, сборка, ctest
+powershell -ExecutionPolicy Bypass -File tools\package_win2012.ps1
+```
+
+`package_win2012.ps1` собирает `dist/f75-sine-z77/` и `dist/f75-sine-z77.zip`: `uppe_thz_dc.exe`, `vcomp140.dll`,
+`N2.dat`, `O2.dat`, `test_simulation_smoke.exe` и три bat-файла:
+
+- `selftest.bat` — `uppe_thz_dc.exe --threads-info` (ядра, группы процессоров, привязка потоков) и вся программа
+  на маленькой сетке (несколько секунд);
+- `run.bat` — `--z-max 77.01 --kw-z 72,73,74,75,76,77 --kw-format bin --checkpoint ckpt.bin`, вывод в `log.txt`;
+  не запускается, если уже есть `res\Imax.dat` или `ckpt.bin`;
+- `resume.bat` — продолжение с `ckpt.bin` после Ctrl+C; после завершения расчета `ckpt.bin` удаляется.
+
 ### Linux, MKL
 
 ```sh
@@ -95,7 +116,7 @@ ctest --preset fftw-openblas
 | `UPPE_BUILD_TESTS` | `ON` | собрать тесты |
 | `UPPE_FOCUS_CM` | `75.0` | фокусное расстояние `focus`, см (константа компиляции; от него зависят `a0` и `Ldifr`) |
 | `UPPE_ZSIC_CM` | `56.25` | `zsic`, см: начало расчёта, плоскость входного поля NPI; меньше `focus`, `a0 = a00·(1 − zsic/focus)` |
-| `UPPE_DC_PROFILE` | `WINDOW` | внешнее поле: `WINDOW` — 10 кВ/см при 71–76.1 см, как в Фортране f75; `SIGMOID_WINDOW`, `SUPERGAUSS`, `SINE` — `DC(z)` из раздела «Внешнее поле DC(z)» (рассчитаны на `f_20cm`); `CONST` — 10 кВ/см везде |
+| `UPPE_DC_PROFILE` | `WINDOW` | внешнее поле: `WINDOW` — 10 кВ/см при 71–76.1 см, как в Фортране f75; `SINE_Z0` — `15·sin((z − z0)·8π/3)` кВ/см на ТГц-этапе f75; `SIGMOID_WINDOW`, `SUPERGAUSS`, `SINE` — `DC(z)` из раздела «Внешнее поле DC(z)» (рассчитаны на `f_20cm`); `CONST` — 10 кВ/см везде |
 
 `-ffast-math`, `/fp:fast` и режим icx по умолчанию (`-fp-model=fast`) отключены намеренно:
 порт воспроизводит фортрановский порядок операций, а fast-math его меняет.
@@ -103,7 +124,7 @@ ctest --preset fftw-openblas
 ## Запуск
 
 ```sh
-uppe_thz_dc [--z-max <см>] [--threads <n>] [--data-dir <папка>] [--out-dir <папка>]
+uppe_thz_dc [--z-max <см>] [--threads <n>] [--affinity cores|none] [--threads-info] [--data-dir <папка>] [--out-dir <папка>]
             [--checkpoint <файл>] [--resume <файл>] [--wall-limit-min <мин>] [--min-free-gb <ГБ>]
             [--max-steps <n>] [--kw-z <z1,z2,...>] [--kw-format bin|text] [--nl-eps <x>]
 ```
@@ -111,7 +132,13 @@ uppe_thz_dc [--z-max <см>] [--threads <n>] [--data-dir <папка>] [--out-di
 - `--z-max` — остановиться, когда `z*Ldifr` достигнет заданного значения (в см).
   Без флага цикл бесконечен, как в Фортране; все файлы сбрасываются на диск каждый шаг,
   так что прерывание процесса вручную ничего не теряет.
-- `--threads` — число потоков OpenMP (по умолчанию `OMP_NUM_THREADS` или все ядра).
+- `--threads` — число потоков OpenMP (по умолчанию `OMP_NUM_THREADS`; на Windows без него — по потоку на физическое ядро
+  всех групп процессоров, на других ОС — значение OpenMP по умолчанию).
+- `--affinity` — `cores` (по умолчанию): на Windows поток `i` привязывается к ядру `floor(i·ncores/nthreads)`
+  через `SetThreadGroupAffinity` до выделения больших массивов, привязка проверяется в конце каждого шага
+  (`src/affinity.cpp`). Без этого Windows держит все потоки процесса в одной группе процессоров (не больше 64
+  логических процессоров), то есть на двухсокетной машине с Hyper-Threading — на одном сокете. `none` — без привязки.
+- `--threads-info` — напечатать ядра, группы процессоров и раскладку потоков и выйти.
 - `--data-dir` — папка с `N2.dat` и `O2.dat` (по умолчанию текущая; копии лежат в `data/`).
 - `--out-dir` — куда писать `res/`, `SpSIC.dat`, `Incident.dat` (по умолчанию текущая папка).
   Подпапки `res/IS`, `res/Fl`, `res/kw_THz`, `res/Or`, `res/Ne`, `res/IO` создаются сами.
@@ -140,7 +167,8 @@ uppe_thz_dc [--z-max <см>] [--threads <n>] [--data-dir <папка>] [--out-di
   Файл пишется через временный и переименовывается.
   Первый сигнал просит остановиться после текущего шага, второй убивает процесс.
 - `--resume` — продолжить с чекпоинта: `FirstStep` и запись файлов сеток пропускаются,
-  `res/Imax.dat`, `res/Nemax.dat`, `res/Energy.dat`, `res/Den.dat` дописываются, снимки продолжают расписание.
+  `res/Imax.dat`, `res/Nemax.dat`, `res/Energy.dat`, `res/Den.dat`, `res/DC.dat` дописываются, снимки продолжают расписание.
+  `res/DC.dat` пишется на каждом шаге ТГц-этапа: `z`, поле первой стадии RK `DC(z)` и второй `DC(z + dz/2)`, кВ/см.
   Результат побитно совпадает с непрерывным расчётом (проверяется тестом `checkpoint`).
 
 Код выхода: 0 — достигнут `--z-max`, 75 — досрочная остановка (чекпоинт записан, если задан), 1 — ошибка.
@@ -225,6 +253,16 @@ DC(z) = 15·sin(z·2·π·50/3)  кВ/см
 
 Параметры — `c::dc_sin_amp`, `dc_sin_cycles`, `dc_sin_span` (используется полный `π` двойной точности `c::dc_sin_pi`).
 
+С `UPPE_DC_PROFILE=SINE_Z0` поле — синус с амплитудой 15 кВ/см, периодом 0.75 см и сдвигом `z0 = 0.27410256473603595` см:
+
+```
+DC(z) = 15·sin((z − z0)·8π/3)  кВ/см
+```
+
+Поле действует на ТГц-этапе f75 (`z ≥ 71` см) и включается скачком: на 71 см оно равно 14.23 кВ/см. На участке 71–77 см
+шаг `dz` около 0.001–0.006 см, то есть больше сотни шагов на период. Параметры — `c::dc_sz_amp`, `dc_sz_z0`,
+`dc_sz_cycles`, `dc_sz_span`.
+
 Поле входит только в нелинейный отклик (`src/nonlinear.cpp`): `P = E³ + 3E²·DC + 3E·DC²` и ток Друде
 `Ne·(E + DC)`. В `E(w,kr)` оно не входит и не распространяется, поэтому `DC(z)` — это амплитуда
 источника в правой части UPPE, явно зависящая от `z`. Внутри одного шага вся временная сетка
@@ -291,7 +329,7 @@ gh workflow run simulate.yml --ref f75 -f z_max=85.5 -f kw_z=77,80,85 -f kw_form
 
 - `grids.tar.gz` — `SpSIC.dat`, `Incident.dat`, `parameters.dat` и файлы сеток (один раз);
 - `segNN_Zaaaa-Zbbbb.tar.gz` — `res/{IS,Fl,Or,Ne,IO}` законченных снимков;
-- `latest_segNN.tar.gz` — `res/Imax.dat`, `Nemax.dat`, `Energy.dat`, `Den.dat` (с начала расчёта), `log_segNN.txt`;
+- `latest_segNN.tar.gz` — `res/Imax.dat`, `Nemax.dat`, `Energy.dat`, `Den.dat`, `DC.dat` (с начала расчёта), `log_segNN.txt`;
 - `kw_Zaaaa.tar.gz` — `res/kw_THz/Zaaaa.kwb` (двоичный kw_THz, по архиву на файл, как только файл записан);
 - `DONE.txt` — появляется, когда достигнут `z_max`.
 
@@ -378,7 +416,7 @@ git tag bench-2 && git push origin bench-2
 | `hankel` | DGEMM-преобразование против `dot_product`, усечения по строкам/частотам, `E + 0.5k`, самообратимость; на ТГц-сетке отсечки по `hcut` (на входе kr→r и на выходе r→kr с `KdivKZ`) дают полное преобразование до 1e-14 |
 | `propagation` | таблицы `kz`, `k_plasma`, фильтры, `LinThread`, `KdivKZ`; `qmax`/`hcut`: за ними `k_plasma` и фильтр равны 0, `hcut ≤ cut`, в том числе при `omega_max` внутри полосы |
 | `nonlinear` | `JefThread_THz` и `JefThread` (оптический этап) целиком (с ионизацией и с выходом за таблицу) при поле 10, 0, −10 и −30000 кВ/см |
-| `dc_profile` | `DC(z)`: для `WINDOW` 10 кВ/см при 71 ≤ z < 76.1 см и нуль вне (проверены обе границы); для `SIGMOID_WINDOW` нечётность относительно 20.373 см и плато ±10 кВ/см, для `SUPERGAUSS` чётность и пик 10 кВ/см, для `SINE` опорные точки и период 0.06 см; `CONST` = 10 кВ/см |
+| `dc_profile` | `DC(z)`: для `WINDOW` 10 кВ/см при 71 ≤ z < 76.1 см и нуль вне (проверены обе границы); для `SIGMOID_WINDOW` нечётность относительно 20.373 см и плато ±10 кВ/см, для `SUPERGAUSS` чётность и пик 10 кВ/см, для `SINE` опорные точки и период 0.06 см, для `SINE_Z0` опорные точки, нуль в `z0` и период 0.75 см; `CONST` = 10 кВ/см |
 | `first_step` | `FirstStep` с входным полем NPI, `SpSIC.dat`, `Incident.dat` |
 | `kw_output` | `.kwb` читается обратно точно (заголовок, оси, `E2 = float(abs2(E))`), текстовый kw_THz дает прежние строки, поврежденный `.kwb` отвергается |
 | `simulation_smoke` | вся программа на уменьшенной сетке от `zsic` до 71.2 см, дважды: kw_THz в точках 71 и 71.1 см в формате `bin` (1–2 файла `.kwb` правильного размера) и в тексте с каждым снимком; оба этапа, расписание снимков, все выходные файлы |

@@ -2,7 +2,7 @@
 # Streams the results of a running simulation to the GitHub release $RELEASE (gh must be authenticated):
 #   grids.tar.gz               SpSIC.dat, Incident.dat and the grid files of res/ (segment 01 only)
 #   segNN_Zaaaa-Zbbbb.tar.gz   res/{IS,Fl,Or,Ne,IO} of the snapshots completed since the last pass
-#   latest_segNN.tar.gz        res/Imax.dat, Nemax.dat, Energy.dat, Den.dat, snapshots of this segment, log_segNN.txt
+#   latest_segNN.tar.gz        scalar diagnostics, radial.dat, snapshots of this segment, log_segNN.txt
 #   kw_Zaaaa.tar.gz            res/kw_THz/Zaaaa.kwb (binary kw_THz, ~250 MB each)
 # Text kw_THz (Z*.dat) is not streamed. A snapshot is complete once its number is listed in res/snapshots.txt;
 # a .kwb file is complete once it has its final name (it is written as .kwb.tmp and renamed).
@@ -39,7 +39,7 @@ stream_grids() {
   for f in "$out"/res/*.dat; do
     b=$(basename "$f")
     case "$b" in
-      Imax.dat | Nemax.dat | Energy.dat | Den.dat) ;;
+      Imax.dat | Nemax.dat | Energy.dat | Den.dat | DC.dat | radial.dat) ;;
       *) files+=("res/$b") ;;
     esac
   done
@@ -72,8 +72,11 @@ stream_latest() {
   local stage="$work/latest" f
   rm -rf "$stage"
   mkdir -p "$stage/res"
-  for f in Imax.dat Nemax.dat Energy.dat Den.dat; do
+  for f in Imax.dat Nemax.dat Energy.dat Den.dat DC.dat radial.dat; do
     [ -f "$out/res/$f" ] && cp "$out/res/$f" "$stage/res/"
+  done
+  for f in "$out"/res/rO_g*.dat "$out"/res/krO_g*.dat; do
+    [ -f "$f" ] && cp "$f" "$stage/res/"
   done
   [ -f "$out/res/snapshots.txt" ] && cp "$out/res/snapshots.txt" "$stage/res/snapshots_seg$seg.txt"
   [ -f "$out/log_seg$seg.txt" ] && cp "$out/log_seg$seg.txt" "$stage/"

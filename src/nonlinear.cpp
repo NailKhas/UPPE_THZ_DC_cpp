@@ -70,7 +70,8 @@ IonTables ion_tables(const Physics& ph) {
 // P overwrites E1 in place (P(iit) depends only on E1(iit)); Ppl ends up holding dJ_dt.
 // Returns the final Ne; nclamp counts table lookups clamped to the last entry.
 inline double medium_response(double* E1, double* Ppl, double* Ohm, int N, double dt, double DC, double I0,
-                              double RefOhm, const IonTables& tab, long long& nclamp) {
+                              double RefOhm, const IonTables& tab, long long& nclamp,
+                              double* front = nullptr, double weight = 0.0) {
   double* P = E1;
   double NeN2 = 0.0, NeO2 = 0.0;
   double VelInt_N2 = 0.0, VelInt_O2 = 0.0;
@@ -103,6 +104,7 @@ inline double medium_response(double* E1, double* Ppl, double* Ohm, int N, doubl
       const double dNeN2 = NeN2 - NeN2_prv;
       const double dNeO2 = NeO2 - NeO2_prv;
       Ne_crt = NeN2 + NeO2;
+      if (front) front[it] += weight * (dNeN2 + dNeO2);
       Ohm[it] = RefOhm * (dNeO2 * c::WO2 + dNeN2 * c::WN2) / dt / E;
     } else {
       Ohm[it] = 0.0;
@@ -210,7 +212,9 @@ long long nonlinear_response_opt(const NonlinearInputs& in, NonlinearOptWorkspac
     std::memcpy(E1, in.et + static_cast<std::size_t>(ir) * ntO, sizeof(double) * static_cast<std::size_t>(ntO));
 
     long long nclamp = 0;
-    const double Ne_crt = medium_response(E1, Ppl, Ohm, ntO, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp);
+    const double Ne_crt = medium_response(E1, Ppl, Ohm, ntO, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp,
+                                           in.front ? (*in.front)[tid].data() : nullptr,
+                                           in.front ? in.radial_weight[ir] : 0.0);
     if (Ne_crt > in.ne_max[ir]) in.ne_max[ir] = Ne_crt;
 
     cplx* bP = ws.binsP[tid].data();

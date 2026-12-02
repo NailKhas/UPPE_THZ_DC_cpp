@@ -26,6 +26,10 @@ enum class RadialKind {
 
 RadialGrid make_radial(const std::vector<double>& roots, int nR, int nR_opt, RadialKind kind);
 
+// Optical grid with an immutable reference spacing. Changing active_n changes the boundary to
+// Rmax*j_active/j_reference while every retained physical r node and the maximum kr stay unchanged.
+RadialGrid make_adaptive_optical_radial(const std::vector<double>& roots, int active_n, int reference_n);
+
 // Frequency axis of one band in the Fortran (centred) indexing 0..nt-1.
 struct Band {
   int nt = 0;

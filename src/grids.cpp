@@ -75,6 +75,10 @@ RadialGrid make_radial(const std::vector<double>& roots, int nR, int nR_opt, Rad
   return g;
 }
 
+RadialGrid make_adaptive_optical_radial(const std::vector<double>& roots, int active_n, int reference_n) {
+  return make_radial(roots, active_n, reference_n, RadialKind::Optical);
+}
+
 Band make_band(int nt, double dw, double wmin) {
   if (nt < 4 || nt % 2 != 0) throw std::invalid_argument("make_band: nt must be even");
   Band b;

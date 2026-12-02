@@ -15,10 +15,11 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr char kMagic[8] = {'U', 'P', 'P', 'E', 'C', 'K', 'P', 'T'};
-constexpr std::int32_t kVersion = 6;
+constexpr std::int32_t kVersion = 9;
+constexpr std::int32_t kLegacyVersion = 8;
 constexpr std::uint64_t kHashSeed = 0xcbf29ce484222325ULL;
 
-struct Header {
+struct HeaderV8 {
   char magic[8];
   std::int32_t version;
   std::int32_t nt_all, nR_first, nR_opt, nR_THz;
@@ -27,8 +28,16 @@ struct Header {
   std::int64_t iz, clamped_total;
   double z, z_flag, Imax;
   std::uint64_t nO, nT;
-  double focus, zsic;
+  double focus, zsic, energy, radius_cm, thz_start, dc_z_ref, prev_z_cm, prev_de, qe;
   std::uint64_t kw_hash;
+};
+
+struct HeaderV9 {
+  HeaderV8 base;
+  std::int32_t nR_reference, nR_active, radial_generation, radial_stable_count;
+  std::int32_t radial_field_lost;
+  std::int32_t reserved[3];
+  double radial_last_remesh_z_cm, radial_previous_z_cm, radial_previous_field_radius_mm;
 };
 
 // FNV-1a over 64-bit words: only detects truncated or damaged files.
@@ -68,6 +77,9 @@ class BinaryFile {
   void read(void* p, std::size_t n) {
     if (n && std::fread(p, 1, n, fp_) != n) throw std::runtime_error("checkpoint is truncated: " + name_);
   }
+  void seek(long offset) {
+    if (std::fseek(fp_, offset, SEEK_SET) != 0) throw std::runtime_error("checkpoint seek failed: " + name_);
+  }
   void close() {
     std::FILE* fp = fp_;
     fp_ = nullptr;
@@ -79,30 +91,113 @@ class BinaryFile {
   std::string name_;
 };
 
+CheckpointInfo info_from_header(const HeaderV8& h, const HeaderV9* h9, const std::string& name) {
+  if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0) throw std::runtime_error("not a checkpoint file: " + name);
+  if (h.version != kLegacyVersion && h.version != kVersion)
+    throw std::runtime_error("unsupported checkpoint version in " + name);
+  CheckpointInfo info;
+  info.version = h.version;
+  info.sizes.nt_all = h.nt_all;
+  info.sizes.nR_first = h.nR_first;
+  info.sizes.nR_opt = h.nR_opt;
+  info.sizes.nR_THz = h.nR_THz;
+  info.active_nR_opt = h9 ? h9->nR_active : h.nR_opt;
+  info.nO = h.nO;
+  info.nT = h.nT;
+  LoopState& s = info.state;
+  s.thz_start = h.thz_start;
+  s.dc_z_ref = h.dc_z_ref;
+  s.prev_z_cm = h.prev_z_cm;
+  s.prev_de = h.prev_de;
+  s.qe = h.qe;
+  s.iz = h.iz;
+  s.clamped_total = h.clamped_total;
+  s.z = h.z;
+  s.z_flag = h.z_flag;
+  s.Imax = h.Imax;
+  s.stage = h.stage;
+  s.kw_next = h.kw_next;
+  s.kw_hash = h.kw_hash;
+  s.radial.reference_n = h9 ? h9->nR_reference : h.nR_opt;
+  s.radial.active_n = info.active_nR_opt;
+  if (h9) {
+    s.radial.generation = h9->radial_generation;
+    s.radial.stable_count = h9->radial_stable_count;
+    s.radial.field_lost = h9->radial_field_lost != 0;
+    s.radial.last_remesh_z_cm = h9->radial_last_remesh_z_cm;
+    s.radial.previous_z_cm = h9->radial_previous_z_cm;
+    s.radial.previous_field_radius_mm = h9->radial_previous_field_radius_mm;
+  }
+  if (h.nt_all < 256 || h.nR_first < 3 || h.nR_opt < 3 || h.nR_THz < 3 ||
+      s.radial.reference_n != h.nR_opt || info.active_nR_opt < 3 || info.active_nR_opt > h.nR_opt)
+    throw std::runtime_error("checkpoint " + name + " has invalid grid sizes");
+  if (h.stage != 0 && h.stage != 1) throw std::runtime_error("checkpoint " + name + " has a bad stage field");
+  if (h.kw_next < 0) throw std::runtime_error("checkpoint " + name + " has a bad kw_THz index");
+  return info;
+}
+
+CheckpointInfo read_info(BinaryFile& f, const std::string& name, HeaderV8* out8 = nullptr, HeaderV9* out9 = nullptr) {
+  HeaderV8 h8{};
+  f.read(&h8, sizeof h8);
+  if (std::memcmp(h8.magic, kMagic, sizeof kMagic) != 0) throw std::runtime_error("not a checkpoint file: " + name);
+  if (h8.version == kLegacyVersion) {
+    if (out8) *out8 = h8;
+    return info_from_header(h8, nullptr, name);
+  }
+  if (h8.version != kVersion) throw std::runtime_error("unsupported checkpoint version in " + name);
+  HeaderV9 h9{};
+  h9.base = h8;
+  f.read(reinterpret_cast<char*>(&h9) + sizeof h8, sizeof h9 - sizeof h8);
+  if (out9) *out9 = h9;
+  return info_from_header(h9.base, &h9, name);
+}
+
 }  // namespace
+
+CheckpointInfo inspect_checkpoint(const fs::path& file) {
+  const std::string name = path_string(file);
+  BinaryFile f(file, false);
+  return read_info(f, name);
+}
 
 void write_checkpoint(const fs::path& file, const Sizes& sizes, const LoopState& state, const AlignedArray<cplx>& E_O,
                       const AlignedArray<cplx>& E_T) {
-  Header h{};
-  std::memcpy(h.magic, kMagic, sizeof kMagic);
-  h.version = kVersion;
-  h.nt_all = sizes.nt_all;
-  h.nR_first = sizes.nR_first;
-  h.nR_opt = sizes.nR_opt;
-  h.nR_THz = sizes.nR_THz;
-  h.dc_profile = c::dc_profile;
-  h.stage = state.stage;
-  h.iz = state.iz;
-  h.clamped_total = state.clamped_total;
-  h.z = state.z;
-  h.z_flag = state.z_flag;
-  h.Imax = state.Imax;
-  h.nO = E_O.size();
-  h.nT = E_T.size();
-  h.focus = c::focus;
-  h.zsic = c::zsic;
-  h.kw_next = state.kw_next;
-  h.kw_hash = state.kw_hash;
+  HeaderV9 h{};
+  HeaderV8& b = h.base;
+  std::memcpy(b.magic, kMagic, sizeof kMagic);
+  b.version = kVersion;
+  b.nt_all = sizes.nt_all;
+  b.nR_first = sizes.nR_first;
+  b.nR_opt = sizes.nR_opt;
+  b.nR_THz = sizes.nR_THz;
+  b.dc_profile = c::dc_profile;
+  b.stage = state.stage;
+  b.iz = state.iz;
+  b.clamped_total = state.clamped_total;
+  b.z = state.z;
+  b.z_flag = state.z_flag;
+  b.Imax = state.Imax;
+  b.nO = E_O.size();
+  b.nT = E_T.size();
+  b.focus = c::focus;
+  b.zsic = c::zsic;
+  b.energy = c::WW0;
+  b.radius_cm = c::Rmax * c::a0;
+  b.thz_start = state.thz_start;
+  b.dc_z_ref = state.dc_z_ref;
+  b.prev_z_cm = state.prev_z_cm;
+  b.prev_de = state.prev_de;
+  b.qe = state.qe;
+  b.kw_next = state.kw_next;
+  b.kw_hash = state.kw_hash;
+  h.nR_reference = state.radial.reference_n ? state.radial.reference_n : sizes.nR_opt;
+  h.nR_active = state.radial.active_n ? state.radial.active_n : sizes.nR_opt;
+  h.radial_generation = state.radial.generation;
+  h.radial_stable_count = state.radial.stable_count;
+  h.radial_field_lost = state.radial.field_lost ? 1 : 0;
+  h.radial_last_remesh_z_cm = state.radial.last_remesh_z_cm;
+  h.radial_previous_z_cm = state.radial.previous_z_cm;
+  h.radial_previous_field_radius_mm = state.radial.previous_field_radius_mm;
 
   const std::size_t bytesO = E_O.size() * sizeof(cplx);
   const std::size_t bytesT = E_T.size() * sizeof(cplx);
@@ -126,14 +221,14 @@ void write_checkpoint(const fs::path& file, const Sizes& sizes, const LoopState&
 LoopState read_checkpoint(const fs::path& file, const Sizes& sizes, AlignedArray<cplx>& E_O, AlignedArray<cplx>& E_T) {
   const std::string name = path_string(file);
   BinaryFile f(file, false);
-  Header h{};
-  f.read(&h, sizeof h);
-  if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0) throw std::runtime_error("not a checkpoint file: " + name);
-  if (h.version != kVersion) throw std::runtime_error("unsupported checkpoint version in " + name);
+  HeaderV8 h8{};
+  HeaderV9 h9{};
+  const CheckpointInfo info = read_info(f, name, &h8, &h9);
+  const HeaderV8& h = info.version == kVersion ? h9.base : h8;
   if (h.nt_all != sizes.nt_all || h.nR_first != sizes.nR_first || h.nR_opt != sizes.nR_opt ||
-      h.nR_THz != sizes.nR_THz || h.nO != E_O.size() || h.nT != E_T.size())
+      (h.nT && h.nR_THz != sizes.nR_THz) || h.nO != E_O.size() || h.nT != E_T.size())
     throw std::runtime_error("checkpoint " + name + " was written for other grid sizes");
-  if (h.focus != c::focus || h.zsic != c::zsic)
+  if (h.energy != c::WW0 || h.radius_cm != c::Rmax * c::a0 || h.focus != c::focus || h.zsic != c::zsic)
     throw std::runtime_error("checkpoint " + name + " was written for focus " + std::to_string(h.focus) +
                              " cm, zsic " + std::to_string(h.zsic) + " cm; this build has focus " +
                              std::to_string(c::focus) + " cm, zsic " + std::to_string(c::zsic) + " cm");
@@ -142,8 +237,6 @@ LoopState read_checkpoint(const fs::path& file, const Sizes& sizes, AlignedArray
                              std::to_string(h.dc_profile) + "; this build has profile " +
                              std::to_string(c::dc_profile) +
                              " (UPPE_DC_PROFILE: 0 = CONST, 1 = SIGMOID_WINDOW, 2 = SUPERGAUSS, 3 = SINE, 4 = WINDOW)");
-  if (h.stage != 0 && h.stage != 1) throw std::runtime_error("checkpoint " + name + " has a bad stage field");
-  if (h.kw_next < 0) throw std::runtime_error("checkpoint " + name + " has a bad kw_THz index");
 
   const std::size_t bytesO = E_O.size() * sizeof(cplx);
   const std::size_t bytesT = E_T.size() * sizeof(cplx);
@@ -153,21 +246,12 @@ LoopState read_checkpoint(const fs::path& file, const Sizes& sizes, AlignedArray
   f.read(&stored, sizeof stored);
   f.close();
 
-  std::uint64_t sum = hash_bytes(&h, sizeof h, kHashSeed);
+  std::uint64_t sum = info.version == kVersion ? hash_bytes(&h9, sizeof h9, kHashSeed)
+                                               : hash_bytes(&h8, sizeof h8, kHashSeed);
   sum = hash_bytes(E_O.data(), bytesO, sum);
   sum = hash_bytes(E_T.data(), bytesT, sum);
   if (sum != stored) throw std::runtime_error("checkpoint " + name + " is damaged (checksum mismatch)");
-
-  LoopState s;
-  s.iz = h.iz;
-  s.clamped_total = h.clamped_total;
-  s.z = h.z;
-  s.z_flag = h.z_flag;
-  s.Imax = h.Imax;
-  s.stage = h.stage;
-  s.kw_next = h.kw_next;
-  s.kw_hash = h.kw_hash;
-  return s;
+  return info.state;
 }
 
 }  // namespace uppe

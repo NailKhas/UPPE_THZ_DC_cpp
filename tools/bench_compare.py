@@ -18,13 +18,19 @@ from pathlib import Path
 
 import numpy as np
 
-# Header of the checkpoint (src/checkpoint.cpp): 8 int32 after the magic, then iz and clamped_total (int64),
-# z, z_flag, Imax (double), nO, nT (uint64), focus, zsic (double), kw_hash (uint64); a uint64 sum at the end.
-CKPT_HEADER = np.dtype(
+CKPT_V8 = np.dtype(
     [("magic", "S8"), ("version", "<i4"), ("nt_all", "<i4"), ("nR_first", "<i4"), ("nR_opt", "<i4"),
      ("nR_THz", "<i4"), ("dc_profile", "<i4"), ("stage", "<i4"), ("kw_next", "<i4"), ("iz", "<i8"),
      ("clamped_total", "<i8"), ("z", "<f8"), ("z_flag", "<f8"), ("Imax", "<f8"), ("nO", "<u8"), ("nT", "<u8"),
-     ("focus", "<f8"), ("zsic", "<f8"), ("kw_hash", "<u8")]
+     ("focus", "<f8"), ("zsic", "<f8"), ("energy", "<f8"), ("radius_cm", "<f8"), ("thz_start", "<f8"),
+     ("dc_z_ref", "<f8"), ("prev_z_cm", "<f8"), ("prev_de", "<f8"), ("qe", "<f8"), ("kw_hash", "<u8")]
+)
+CKPT_V9 = np.dtype(
+    CKPT_V8.descr
+    + [("nR_reference", "<i4"), ("nR_active", "<i4"), ("radial_generation", "<i4"),
+       ("radial_stable_count", "<i4"), ("radial_field_lost", "<i4"), ("reserved", "<i4", (3,)),
+       ("radial_last_remesh_z_cm", "<f8"), ("radial_previous_z_cm", "<f8"),
+       ("radial_previous_field_radius_mm", "<f8")]
 )
 SCALARS = ("Imax.dat", "Energy.dat", "Nemax.dat", "Den.dat")
 PHASES = ("hnkT", "hnkO", "nl", "fft", "lin", "io")
@@ -33,11 +39,19 @@ CHUNK = 1 << 22
 
 def read_fields(path: Path):
     """Header and read-only memmaps of E_O and E_T of a checkpoint."""
-    h = np.fromfile(path, dtype=CKPT_HEADER, count=1)
+    with path.open("rb") as f:
+        prefix = f.read(12)
+    if len(prefix) != 12 or prefix[:8] != b"UPPECKPT":
+        raise RuntimeError(f"{path}: not a checkpoint")
+    version = int.from_bytes(prefix[8:12], "little", signed=True)
+    dtype = CKPT_V8 if version == 8 else CKPT_V9 if version == 9 else None
+    if dtype is None:
+        raise RuntimeError(f"{path}: unsupported checkpoint version {version}")
+    h = np.fromfile(path, dtype=dtype, count=1)
     if h.size != 1 or h["magic"][0] != b"UPPECKPT":
         raise RuntimeError(f"{path}: not a checkpoint")
     nO, nT = int(h["nO"][0]), int(h["nT"][0])
-    off = CKPT_HEADER.itemsize
+    off = dtype.itemsize
     if path.stat().st_size != off + 16 * (nO + nT) + 8:
         raise RuntimeError(f"{path}: size does not match the header")
     E_O = np.memmap(path, dtype="<c16", mode="r", offset=off, shape=(nO,))
@@ -47,6 +61,8 @@ def read_fields(path: Path):
 
 def field_diff(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
     """||b - a||_2 / ||a||_2 and max|b - a| / max|a|, in chunks."""
+    if a.size != b.size:
+        raise RuntimeError("adaptive checkpoints use different radial bases; remesh both fields to a common grid")
     num = den = dmax = amax = 0.0
     for i in range(0, a.size, CHUNK):
         x = np.asarray(a[i : i + CHUNK])
