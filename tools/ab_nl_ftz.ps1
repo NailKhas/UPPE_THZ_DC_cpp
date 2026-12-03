@@ -8,7 +8,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Work,
     [ValidateRange(2,2147483647)][int]$Steps = 8,
     [ValidateRange(1,2147483647)][int]$ControlSteps = 1,
-    [switch]$Reverse
+    [switch]$Reverse,
+    [switch]$SkipZero,
+    [switch]$Profile
 )
 $ErrorActionPreference = 'Stop'
 $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -84,6 +86,42 @@ function Assert-Pinning([string]$log) {
     }
 }
 
+function Assert-SkipDiagnostics([string]$log,[int]$skip,[long]$first,[int]$length) {
+    # Each record must stand on its own. Never borrow counters from another RK or step.
+    $required = ('rk R_nl threads skip_zero_plasma ionized_rows current_source_rows ohm_rows ' +
+                 'fft_ifft_calls fft_P_calls fft_J_calls fft_Ohm_calls fft_calls ' +
+                 'skipped_current_rows skipped_fft_J skipped_fft_Ohm').Split(' ')
+    $step = $first - 1
+    $rk = 2
+    foreach ($line in [IO.File]::ReadLines($log)) {
+        if ($line -match '^\s*Step (\d+)\s*$') {
+            if ($rk -ne 2 -or [long]$Matches[1] -ne $step + 1) { throw "Incomplete/out-of-order RK records before $line in $log" }
+            $step++
+            $rk = 0
+        } elseif ($line -match '^\s*NL diagnostics:') {
+            $c = @{}
+            foreach ($m in [regex]::Matches($line,'(?<!\S)(\w+)=(\d+)(?!\S)')) {
+                $c.Add($m.Groups[1].Value,[long]$m.Groups[2].Value)
+            }
+            foreach ($key in $required) {
+                if (!$c.ContainsKey($key)) { throw "Missing $key in $log at step ${step}: $line" }
+            }
+            $rk++
+            $r = $c.R_nl
+            $j = if ($skip) { $c.current_source_rows } else { $r }
+            $ohm = if ($skip) { $c.ohm_rows } else { $r }
+            if ($step -lt $first -or $rk -gt 2 -or $c.rk -ne $rk -or $c.threads -ne 40 -or
+                $c.skip_zero_plasma -ne $skip -or $r -lt 1 -or $c.ionized_rows -gt $r -or
+                $c.current_source_rows -gt $r -or $c.ohm_rows -gt $r -or
+                $c.fft_ifft_calls -ne $r -or $c.fft_P_calls -ne $r -or $c.fft_J_calls -ne $j -or
+                $c.fft_Ohm_calls -ne $ohm -or $c.fft_calls -ne (2*$r + $j + $ohm) -or
+                $c.skipped_current_rows -ne ($r - $j) -or $c.skipped_fft_J -ne ($r - $j) -or
+                $c.skipped_fft_Ohm -ne ($r - $ohm)) { throw "Invalid RK/skip/FFT counters in $log at step ${step}: $line" }
+        }
+    }
+    if ($rk -ne 2 -or $step -ne $first + $length - 1) { throw "Missing paired RK diagnostics in $log" }
+}
+
 function Start-Arm([string]$label,[int]$length) {
     $dir = Join-Path $workPath $label
     $res = [IO.Directory]::CreateDirectory((Join-Path $dir 'res')).FullName
@@ -92,8 +130,11 @@ function Start-Arm([string]$label,[int]$length) {
         [IO.File]::Copy($f,$copy)
         [IO.File]::SetAttributes($copy,[IO.FileAttributes]::Normal)
     }
-    $mode = @{off='0'; on='1'; inherited=$null}[$label]
+    $arm = @{off='0'; on='1'; inherited=$null}[$label]
+    $mode = if ($SkipZero) { '0' } else { $arm }
+    $skip = if ($SkipZero) { $arm } else { '0' }
     [Environment]::SetEnvironmentVariable('UPPE_NL_FTZ',$mode,'Process')
+    $env:UPPE_NL_SKIP_ZERO_PLASMA = $skip
     $stop = $h.Step + [long]$length
     $outCkpt = Join-Path $dir 'out.bin'
     $log = Join-Path $dir 'log.txt'
@@ -109,7 +150,8 @@ function Start-Arm([string]$label,[int]$length) {
     # Start-Process joins its argument list on old PowerShell. All paths here are absolute,
     # non-root files/dirs without trailing slashes; quotes cannot occur in a Windows file name.
     $command = ($argv | ForEach-Object { '"' + $_ + '"' }) -join ' '
-    [IO.File]::WriteAllText((Join-Path $dir 'command.txt'),"UPPE_NL_FTZ=$mode`r`n`"$exe`" $command`r`n")
+    [IO.File]::WriteAllText((Join-Path $dir 'command.txt'),
+        "UPPE_NL_FTZ=$mode`r`nUPPE_NL_SKIP_ZERO_PLASMA=$skip`r`nUPPE_NL_PROFILE=$profileMode`r`n`"$exe`" $command`r`n")
     Write-Host "$label : step $($h.Step) -> $stop ; $log"
     $proc = Start-Process -FilePath $exe -ArgumentList $command -WorkingDirectory $pkg -NoNewWindow -Wait -PassThru `
         -RedirectStandardOutput $log -RedirectStandardError (Join-Path $dir 'stderr.txt')
@@ -118,14 +160,20 @@ function Start-Arm([string]$label,[int]$length) {
     try { $end = Read-Header $result } finally { $result.Dispose() }
     if ($end.Step -ne $stop -or $end.Stage -ne 1) { throw "$label stopped early at $($end.Step), expected $stop" }
     Assert-Pinning $log
-    $requested = if ($label -eq 'inherited') { 'inherited' } else { $mode }
-    $active = switch ($label) { 'off' {'0'} 'on' {'40'} 'inherited' {'\d+'} }
+    $requested = if ($null -eq $mode) { 'inherited' } else { $mode }
+    $active = switch ($requested) { '0' {'0'} '1' {'40'} 'inherited' {'\d+'} }
     foreach ($pattern in "NL FTZ/DAZ: requested=$requested, threads=40\s*$",
                           "NL MXCSR active: ftz=$active/40 daz=$active/40 underflow_mask=40/40\s*$",
                           'NL MXCSR restored: 40/40') {
         if (!(Select-String -LiteralPath $log -Pattern $pattern -Quiet)) {
             throw "$label did not confirm the requested mode/team/restoration. See $log"
         }
+    }
+    if ($SkipZero) {
+        if (!(Select-String -LiteralPath $log -Pattern "^\s*NL skip_zero_plasma=$skip\s*$" -Quiet)) {
+            throw "$label did not confirm the skip mode. Check the executable in $pkg."
+        }
+        if ($Profile) { Assert-SkipDiagnostics $log ([int]$skip) $h.Step $length }
     }
 }
 
@@ -138,10 +186,11 @@ $workPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSP
 if ((Test-Path -LiteralPath $workPath) -or $workPath.StartsWith($source + '\',[StringComparison]::OrdinalIgnoreCase)) {
     throw 'Work must be a NEW directory outside SourceOut. Never reuse partial results.'
 }
-if ($ControlSteps -gt $Steps) { throw 'ControlSteps cannot exceed Steps' }
+if ($SkipZero -and $PSBoundParameters.ContainsKey('ControlSteps')) { throw 'ControlSteps applies only to the FTZ experiment' }
+if (!$SkipZero -and $ControlSteps -gt $Steps) { throw 'ControlSteps cannot exceed Steps' }
 $sourceRes = Join-Path $source 'res'
 if (Get-Process -Name 'uppe_thz_dc' -ErrorAction SilentlyContinue) { throw 'Stop the other solver before benchmarking' }
-$envNames = 'UPPE_HANKEL_FTZ','UPPE_NL_FTZ','UPPE_NL_PROFILE','UPPE_NL_DENORMAL_DIAG','OMP_DYNAMIC'
+$envNames = 'UPPE_HANKEL_FTZ','UPPE_NL_FTZ','UPPE_NL_SKIP_ZERO_PLASMA','UPPE_NL_PROFILE','UPPE_NL_DENORMAL_DIAG','OMP_DYNAMIC'
 $saved = @{}
 foreach ($n in $envNames) { $saved[$n] = [Environment]::GetEnvironmentVariable($n,'Process') }
 # Deny writes, deletes and replacements for ALL arms. The solver independently verifies its native checksum.
@@ -151,7 +200,8 @@ try {
     Assert-F100 $h
     $env:UPPE_HANKEL_FTZ = '1'
     $env:OMP_DYNAMIC = 'FALSE'
-    [Environment]::SetEnvironmentVariable('UPPE_NL_PROFILE',$null,'Process')
+    $profileMode = if ($Profile) { '1' } elseif ($SkipZero) { '0' } else { $null }
+    [Environment]::SetEnvironmentVariable('UPPE_NL_PROFILE',$profileMode,'Process')
     [Environment]::SetEnvironmentVariable('UPPE_NL_DENORMAL_DIAG',$null,'Process')
     $null = New-Item -ItemType Directory -Path $workPath
     $seed = [IO.Directory]::CreateDirectory((Join-Path $workPath 'source-res')).FullName
@@ -164,13 +214,15 @@ try {
     Assert-Pinning $pinLog
     $id = (Get-FileHash -LiteralPath $ckptPath -Algorithm SHA256).Hash
     $binId = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+    $experiment = if ($SkipZero) { 'strict zero plasma (NL FTZ=0)' } else { 'NL FTZ (skip zero plasma=0)' }
     [IO.File]::WriteAllText((Join-Path $workPath 'inputs.txt'),
-        "checkpoint=$ckptPath`r`nsha256=$id`r`nversion=$($h.Version) S=$($h.Step)`r`nsource=$source`r`nexe=$exe`r`nexe_sha256=$binId`r`nHankel FTZ=1; NL profile/denormal diagnostics unset; OMP_DYNAMIC=FALSE`r`n")
+        "checkpoint=$ckptPath`r`nsha256=$id`r`nversion=$($h.Version) S=$($h.Step)`r`nsource=$source`r`nexe=$exe`r`nexe_sha256=$binId`r`nexperiment=$experiment; reverse=$Reverse; Hankel FTZ=1; UPPE_NL_PROFILE=$profileMode; denormal diagnostics unset; OMP_DYNAMIC=FALSE`r`n")
     $order = if ($Reverse) { 'on','off' } else { 'off','on' }
     foreach ($label in $order) { Start-Arm $label $Steps }
-    Start-Arm 'inherited' $ControlSteps
+    if (!$SkipZero) { Start-Arm 'inherited' $ControlSteps }
 } finally {
     $inputStream.Dispose()
     foreach ($n in $envNames) { [Environment]::SetEnvironmentVariable($n,$saved[$n],'Process') }
 }
-Write-Host "All three runs reached their requested absolute step. Compare off/on under $workPath (see ab_nl_ftz.txt)."
+if ($SkipZero) { Write-Host "Skip off/on reached their requested absolute step. Compare $workPath (see ab_skip_zero.txt)." }
+else { Write-Host "All three runs reached their requested absolute step. Compare off/on under $workPath (see ab_nl_ftz.txt)." }

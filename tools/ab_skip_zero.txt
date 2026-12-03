@@ -1,0 +1,100 @@
+f100 server A/B: skip only strictly zero plasma sources in THz NL
+================================================================
+Use the SAME skip-capable package, healthy frozen THz checkpoint and matching
+stopped result directory (the parent of res) for every arm. Prefer a v10
+checkpoint near 89.2 cm with room for 20 accepted steps before 105.01 cm.
+Repeat separately near the filament maximum if a healthy checkpoint is
+available. Do not run these commands against a live calculation.
+
+Windows PowerShell 4+, on the otherwise idle 40-core server. Edit these paths:
+
+  $pkg = 'D:\solver\f100-6mJ-dc5cm-skip-zero'
+  $ck  = 'E:\frozen\thz-84-105.ckpt'
+  $src = 'E:\frozen\thz-84-105'
+  $ab  = 'E:\bench'
+  $run = Join-Path $pkg 'ab_nl_ftz.ps1'
+  $argsAB = @{Package=$pkg; Checkpoint=$ck; SourceOut=$src; Steps=20; SkipZero=$true}
+
+1. Profile both arms; check the actual FFT counts separately for each RK:
+
+  & $run @argsAB -Work "$ab\skip-profile" -Profile
+  Select-String -Path "$ab\skip-profile\off\log.txt","$ab\skip-profile\on\log.txt" -Pattern 'NL diagnostics:'
+
+2. Measure wall time without NL profiling in either arm:
+
+  & $run @argsAB -Work "$ab\skip-wall"
+
+3. Repeat with reversed execution order in NEW directories, one pair at a time:
+
+  & $run @argsAB -Work "$ab\skip-wall-reverse" -Reverse
+  & $run @argsAB -Work "$ab\skip-profile-reverse" -Profile -Reverse
+
+off/ and on/ ALWAYS mean UPPE_NL_SKIP_ZERO_PLASMA=0 and 1, respectively.
+Both force UPPE_NL_FTZ=0 (FTZ/DAZ off), Hankel FTZ=1, denormal scan off,
+OMP_DYNAMIC=FALSE, 40 pinned workers. -Profile sets UPPE_NL_PROFILE=1 for
+both; omitting it sets 0 for both in this experiment. Without -SkipZero the
+runner still executes the separate three-arm FTZ experiment (ab_nl_ftz.txt).
+
+Each pair is serial, with one read-only input checkpoint locked against
+writes/deletion throughout; no extra multi-GB input copy per arm is needed.
+The runner freezes the top-level res files once, then copies them into each
+arm's private result directory. Each arm writes its own out.bin, log.txt,
+stderr.txt, command.txt and new snapshots. inputs.txt records the binary
+and input SHA256; compare them across pairs. Use a new Work path outside
+SourceOut for every invocation (including retries). Allow ~4.3 GB for each
+output checkpoint plus snapshots and new kw files. Both stops are absolute
+checkpoint step S+20 (exit 75), with identical grid, z, DC, nl_eps, Ne*dz
+cap, affinity and output schedule. For a spectrum, choose a checkpoint/span
+crossing an existing kw target; do not move the targets between runs.
+
+For a profiled pair each "NL diagnostics:" line identifies one step's RK
+stage, R_nl, ionized_rows, current_source_rows and ohm_rows. The runner
+checks the mode and individual FFT/skip counters in THAT record, twice per
+step, in RK1/RK2 order. IFFT and Kerr FFT run on all R_nl rows. Expected:
+
+  off: fft_calls = 4*R_nl; skipped_current_rows, skipped_fft_J/Ohm = 0.
+  on:  fft_calls = 2*R_nl + current_source_rows + ohm_rows;
+       fft_J_calls = current_source_rows; fft_Ohm_calls = ohm_rows;
+       skipped_current_rows = skipped_fft_J = R_nl - current_source_rows;
+       skipped_fft_Ohm = R_nl - ohm_rows.
+
+Sum fft_calls over the two RK stages for transforms per step. Compare the
+two source counts on paired steps/RKs; do not infer them from ionized_rows.
+Use wall_s for an RK, phases nl for both RKs together. Phase mean_thread_s
+is summed worker time divided by team size, not elapsed time. Inspect Heun,
+FFT J, FFT Ohm and memcpy costs; do not add aggregate and component copies.
+No RK counters are expected with the profiler off; use that pair for speedup.
+
+On the analysis host (64-bit Python + NumPy), copy the complete work dirs.
+Point $ab at their parent and $pkg at the directory containing bench_compare.py
+and kw_spectrum.py. Always use off as reference, even for reversed runs:
+
+  foreach ($name in 'skip-profile','skip-wall','skip-wall-reverse','skip-profile-reverse') {
+      $d = Join-Path $ab $name
+      python "$pkg\bench_compare.py" "off=$d\off" "on=$d\on" --server --phase-floor 1e-9 --out "$d\summary.md"
+      if ($LASTEXITCODE -ne 0) { throw "Comparison failed: $d" }
+  }
+
+Report commit/preset, hashes, env, grid, actual step IDs and z interval.
+The report pairs absolute steps and full-precision planes, excludes the
+first resumed step from timing only, and reports mean/median step wall, nl,
+hnkO, hnkT and R_nl. The workload table reports the first step separately
+and uses the actual "THz outputs:" flags to split ordinary, full-snapshot
+and kw steps. It reports mean and median wall and NL times, seconds per
+1000 row-stage evaluations, seconds per accepted cm, and (when profiled)
+mean FFTs per step. Compare like subsets and reversed pairs for order noise.
+
+Accuracy includes the first step: check finite FP64 complex E_O/E_T at
+the same final z (rel L2, max abs; use absolute error at zero reference),
+clamped_total, Imax, Energy, Nemax, Den, Plasma, and matched radial/spectral
+snapshots including weak frequency/angle bands and the propagating integral.
+FP32 kw intensity alone cannot validate complex amplitudes/phases. The
+--phase-floor option also compares the FP64 fields with kr*dkr*dw weights
+from the saved grid axes. It reports wrapped phase error (radians) for
+reference amplitudes >= the selected fraction of the band peak; selected
+nodes where the test amplitude is zero are counted as undefined phases.
+This reporting floor does NOT filter the solver, spectra or norm metrics.
+Intermediate RK sources are covered by the row tests, not saved in out.bin.
+Strict skipping should agree exactly or at rounding/signed-zero level. A
+completed run/report is not a numerical pass or an acceleration claim:
+inspect differences and missing samples before enabling anything by default.

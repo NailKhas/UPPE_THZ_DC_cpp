@@ -148,6 +148,51 @@ def field_diff(a, b):
     return diff
 
 
+def cylindrical_metrics(a, b, kr, dw, peak, floor):
+    """Quadrature on the checkpoint (kr,w) grid, not a Parseval identity for the DHT."""
+    require(len(kr) >= 2 and np.isfinite(kr).all() and (kr > 0).all() and (np.diff(kr) > 0).all(),
+            "bad checkpoint radial wavenumber axis")
+    require(math.isfinite(dw) and dw > 0 and a.size == b.size and a.size % len(kr) == 0,
+            "bad frequency spacing or checkpoint shape")
+    a, b = a.reshape(len(kr), -1), b.reshape(len(kr), -1)
+    weights = np.sqrt(kr * np.gradient(kr) * dw)
+    ref, err = Norm(), Norm()
+    max_phase, phase_nodes, lost = 0., 0, 0
+    for x, y, weight in zip(a, b, weights):
+        diff = Difference()
+        diff.add(x, y)
+        # Weight the scaled row norms, not raw near-underflow fields.
+        for src, dst in ((diff.ref, ref), (diff.err, err)):
+            if src.exp is not None:
+                dst.add(np.asarray(src.length * weight), shift=src.exp)
+        if diff.ref.exp is None:
+            continue
+        # Scale the row before hypot, as for the unweighted norm. Compare
+        # amplitudes with the reference BAND peak, not a separate peak per row.
+        mag = np.hypot(np.ldexp(x.real, -diff.ref.exp), np.ldexp(x.imag, -diff.ref.exp))
+        use = np.ldexp(mag, diff.ref.exp - peak.exp) >= floor * peak.peak
+        lost += int(np.count_nonzero(use & (y == 0)))
+        use &= y != 0
+        if np.any(use):
+            d = np.abs(np.angle(y[use]) - np.angle(x[use]))
+            max_phase = max(max_phase, np.minimum(d, 2 * math.pi - d).max())
+            phase_nodes += int(use.sum())
+    return err.value(), err.value(denominator=ref), max_phase if phase_nodes else None, phase_nodes, lost
+
+
+def spectral_axes(run, name):
+    optical = name == "E_O"
+    gen = run.h["radial_generation"] if "radial_generation" in run.h.dtype.names else 0
+    radial = (f"krO_g{gen:03d}.dat" if gen else "krO1.dat") if optical else "krT.dat"
+    kr = np.loadtxt(run.res / radial, skiprows=1, ndmin=1)
+    w = np.loadtxt(run.res / ("wO2.dat" if optical else "wT2.dat"), skiprows=1, usecols=1, max_rows=2)
+    require(w.size == 2, "missing frequency spacing")
+    nr = (run.h["nR_active"] if optical and "nR_active" in run.h.dtype.names else
+          run.h["nR_opt"] if optical else run.h["nR_THz"]) - 1
+    require(kr.shape == (nr,), f"{radial}: axis does not match checkpoint")
+    return kr, w[1] - w[0]
+
+
 def parse_log(path):
     """Commit a Step record ONLY at 'step time'; printed iz and z are pre-advance."""
     steps, current, modes = [], None, []
@@ -156,11 +201,22 @@ def parse_log(path):
         if re.fullmatch(r"Step \d+", line):
             require(current is None, f"{path}: incomplete step before {line}")
             current = {"iz": int(line.split()[1])}
-        elif line.startswith(("NL FTZ/DAZ:", "NL MXCSR ")):
+        elif line.startswith(("NL FTZ/DAZ:", "NL MXCSR ", "NL skip_zero_plasma=")):
             modes.append(line)
         elif current is not None:
             if " Imax = " in line:
                 current["log_z"] = float(line.split()[0])
+            elif line.startswith("THz outputs:"):
+                m = re.fullmatch(r"THz outputs: full_snapshot=([01]) kw_THz=([01])", line)
+                require(m, f"{path}: malformed THz output flags")
+                current["outputs"] = ("ordinary", "kw only", "full snapshot", "full snapshot + kw")[
+                    2 * int(m[1]) + int(m[2])]
+            elif line.startswith("NL diagnostics:") and " skip_zero_plasma=" in line:
+                counters = dict(token.split("=", 1) for token in line.split()[2:])
+                stage = int(counters["rk"])
+                calls = current.setdefault("rk_fft", {})
+                require(stage in (1, 2) and stage not in calls, f"{path}: unexpected RK stage")
+                calls[stage] = int(counters["fft_calls"])
             elif line.startswith("phases "):
                 t = line.split()
                 for p in (*PHASES, "R_nl"):
@@ -223,6 +279,10 @@ class Run:
     def positions(self, n):
         return {int(z * 100) for z in self.z[:n]}
 
+    def end_cm(self):
+        ldifr = 2 * 3.1415926536 / 800e-7 * (.3 * (1 - self.h["zsic"] / self.h["focus"])) ** 2
+        return self.h["z"] * ldifr
+
 
 def pair(ref, run, prefix=False):
     n = len(run.steps)
@@ -233,8 +293,7 @@ def pair(ref, run, prefix=False):
                 "radius_cm", "dc_profile", "dc_z_ref", "energy", "thz_start", "kw_hash"):
         require(ref.h[key] == run.h[key], f"{run.path}: incompatible checkpoint {key}")
     # Header z is normalized. Same grid/focus/z0 => same Ldifr for these builds.
-    ldifr = 2 * 3.1415926536 / 800e-7 * (.3 * (1 - ref.h["zsic"] / ref.h["focus"])) ** 2
-    aligned(ref.h["z"] * ldifr if same_end else ref.z[n], run.h["z"] * ldifr, "post-step checkpoint z_cm")
+    aligned(ref.end_cm() if same_end else ref.z[n], run.end_cm(), "post-step checkpoint z_cm")
     if same_end:
         require(ref.h["kw_next"] == run.h["kw_next"], "divergent kw schedule")
     return n
@@ -271,6 +330,30 @@ def timings(lines, label, run, ref):
     wall = sum(s["step"] for s in body)
     if wall and all("nl" in s for s in body):
         lines.append(f"\nNL fraction of summed wall time: {sum(s['nl'] for s in body)/wall:.3%}.")
+    if all("outputs" in s and s.get("R_nl", 0) > 0 for s in run.steps):
+        # Snapshot filenames have only centi-cm precision: several ordinary
+        # steps can share one such name. Use the actual per-step solver flags.
+        dz = np.diff(np.append(run.z, run.end_cm()))
+        require((dz > 0).all(), f"{run.path}: nonpositive step length")
+        groups = {}
+        for i, step in enumerate(run.steps):
+            group = ("first: " if i == 0 else "") + step["outputs"]
+            groups.setdefault(group, []).append(i)
+        lines.extend(["", "THz steps by output workload (both RK stages):", ""])
+        rows = []
+        for group, ids in groups.items():
+            steps = [run.steps[i] for i in ids]
+            wall = [s["step"] for s in steps]
+            nls = [s["nl"] for s in steps]
+            ffts = [s["rk_fft"] for s in steps if "rk_fft" in s]
+            require(not ffts or (len(ffts) == len(steps) and all(f.keys() == {1, 2} for f in ffts)),
+                    f"{run.path}: missing RK counters")
+            rows.append([group, len(steps), *map(fmt, (statistics.mean(wall), statistics.median(wall),
+                         statistics.mean(nls), statistics.median(nls), sum(wall) / dz[ids].sum(),
+                         1000 * sum(nls) / (2 * sum(s["R_nl"] for s in steps)),
+                         statistics.mean(sum(f.values()) for f in ffts) if ffts else None))])
+        markdown(lines, ("outputs", "n", "wall mean s", "wall median s", "NL mean s", "NL median s",
+                         "wall s/cm", "NL s/1000 stage-rows", "mean FFTs/step (profile)"), rows)
 
 
 def physical(lines, ref, run, n, server):
@@ -437,11 +520,24 @@ def report(args):
         lines.extend(["", f"### {label} vs {ref_label}: new physical outputs (warm-up included)", ""])
         physical(lines, ref, run, len(run.steps), args.server)
         if len(run.steps) == len(ref.steps):
-            rows = []
+            rows, weighted = [], []
             for name, x, y in (("E_O", ref.opt, run.opt), ("E_T", ref.thz, run.thz)):
-                rows.append([name, *map(fmt, field_diff(x, y).values())])
+                diff = field_diff(x, y)
+                rows.append([name, *map(fmt, diff.values())])
+                if args.phase_floor is not None and x.size:
+                    kr, dw = spectral_axes(ref, name)
+                    other_kr, other_dw = spectral_axes(run, name)
+                    aligned(kr, other_kr, name + " kr", 0)
+                    aligned(dw, other_dw, name + " dw", 0)
+                    metrics = cylindrical_metrics(x, y, kr, dw, diff.ref, args.phase_floor)
+                    weighted.append([name, *map(fmt, metrics[:3]), *metrics[3:]])
             lines.extend(["", "FP64 complex fields (use absolute error when the reference is nearly zero):", ""])
             markdown(lines, ("field", "ref L2", "abs L2 error", "rel L2 error", "max abs error", "rel max"), rows)
+            if weighted:
+                lines.extend(["", "FP64 spectral quadrature: kr*dkr*dw in solver axis units (common "
+                              f"azimuthal factor omitted). Phase uses |ref| >= {args.phase_floor:g} * band peak.", ""])
+                markdown(lines, ("field", "weighted abs L2", "weighted rel L2", "max phase error (rad)",
+                                 "phase nodes", "selected nodes with zero test amplitude"), weighted)
             for key in ("qe", "ne_peak", "clamped_total"):
                 if key in ref.h.dtype.names and key in run.h.dtype.names:
                     lines.append(f"checkpoint {key} ref/run: {ref.h[key]} / {run.h[key]}")
@@ -457,10 +553,13 @@ def main() -> None:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--server", action="store_true", help="require f100 history, phases, snapshot and kw schedules")
     ap.add_argument("--control", type=Path, help="additional inherited run on a prefix of the same steps")
+    ap.add_argument("--phase-floor", type=float, help="also report cylindrical weighted FP64 L2 and phase "
+                    "above this fraction of each reference band peak (requires res grid axes)")
     ap.add_argument("--freq-cuts", default="1,5,25", help="interior positive frequency edges, THz")
     ap.add_argument("--angle-cuts", default="5,30", help="interior angle edges in (0,90), degrees")
     args = ap.parse_args()
     try:
+        require(args.phase_floor is None or 0 < args.phase_floor <= 1, "--phase-floor must be in (0,1]")
         args.freq_edges = band_edges(args.freq_cuts, math.inf)
         args.angle_edges = band_edges(args.angle_cuts, 90.)
         text = report(args)

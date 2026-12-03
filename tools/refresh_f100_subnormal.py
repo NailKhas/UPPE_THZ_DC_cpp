@@ -2,7 +2,9 @@
 
 Run on the Windows build host: python tools/refresh_f100_subnormal.py
 The original ZIP is only replaced after both extracted-package selftests succeed.
+Pass --skip-zero to build a separate f100-6mJ-dc5cm-skip-zero.zip from that base.
 """
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -20,7 +22,8 @@ REPLACEMENTS = {
     "uppe_thz_dc.exe": BUILD / "uppe_thz_dc.exe",
     "test_simulation_smoke.exe": BUILD / "tests" / "test_simulation_smoke.exe",
     "test_adaptive_simulation.exe": BUILD / "tests" / "test_adaptive_simulation.exe",
-    **{f: ROOT / "tools" / f for f in ("ab_nl_ftz.ps1", "ab_nl_ftz.txt", "bench_compare.py", "kw_spectrum.py")},
+    **{f: ROOT / "tools" / f for f in ("ab_nl_ftz.ps1", "ab_nl_ftz.txt", "ab_skip_zero.txt",
+                                       "bench_compare.py", "kw_spectrum.py")},
 }
 BASE = {
     "uppe_thz_dc.exe", "test_simulation_smoke.exe", "test_adaptive_simulation.exe",
@@ -36,24 +39,37 @@ overrides restore MXCSR before returning. Optical NL and Hankel are independent.
 The first THz NL call reports actual worker modes; inherited need not mean off.
 
 Optional diagnostics in cmd.exe (separate runs; disable both for timing):
-  rem Nine phases per THz RK stage, with separate FFT and memcpy timings.
+  rem Per-stage timings for FFTs, Heun and each memcpy.
   set "UPPE_NL_PROFILE=1"
   rem Bitwise scans of all active rows; expensive on the full grid.
   set "UPPE_NL_DENORMAL_DIAG=1"
 Set either variable to 0 or unset it to disable. The FFT MXCSR checks observe
 the calling thread at the FFT boundary, not the library's internal arithmetic.
 wall_s is elapsed NL time per RK stage; thread_s is summed over workers.
-Sum mean_thread_s over phases for mean_measured_s. wall_minus_mean_s also
+Sum mean_thread_s over phases (exclude the aggregate memcpy) for mean_measured_s. wall_minus_mean_s also
 includes worker imbalance, unmeasured work and any enabled diagnostic scans.
-For a step, sum each timing across its RK stages. The two row counts are per
+For a step, sum each timing across its RK stages. The row counts are per
 stage: ionized_rows counts final Ne > 0, photocurrent_rows counts rows with
 any finite nonzero integrated J (the FFT uses dJ/dt). Copies between internal
 buffers are in memcpy; preparation inside centered_backward is in ifft.
 See ab_nl_ftz.txt for the isolated checkpoint A/B and results comparison.
+
+Strict zero-plasma skip (THz NL only)
+------------------------------------
+UPPE_NL_SKIP_ZERO_PLASMA defaults to 0; set to 1 to skip Heun and/or the
+plasma FFTs only when their respective discrete sources are identically
+zero. The inverse THz FFT and forward Kerr FFT still run for every row.
+No new threshold, checkpoint format or change to the launchers.
+See ab_skip_zero.txt for the two paired experiments on the compute server.
 """
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--skip-zero", action="store_true", help="write a separate skip-zero release ZIP")
+    args = parser.parse_args()
+    release = "f100-6mJ-dc5cm-skip-zero" if args.skip_zero else NAME
+    target = ZIP.with_name(release + ".zip")
     if os.name != "nt":
         raise SystemExit("Package selftest requires a Windows build host")
     cache = (BUILD / "CMakeCache.txt").read_text(encoding="utf-8")
@@ -65,7 +81,7 @@ def main():
     expected = {}
     with tempfile.TemporaryDirectory(dir=ZIP.parent, prefix=".f100-") as tmp:
         tmp = Path(tmp)
-        candidate = tmp / ZIP.name
+        candidate = tmp / target.name
         with zipfile.ZipFile(ZIP) as src, zipfile.ZipFile(candidate, "w", zipfile.ZIP_DEFLATED) as dst:
             original = [e.filename.replace("\\", "/") for e in src.infolist() if not e.is_dir()]
             names = {f"{NAME}/{f}" for f in BASE}
@@ -82,24 +98,25 @@ def main():
                 if name == "README.txt":
                     base = data.split(README.splitlines()[0].encode(), 1)[0].rstrip()
                     data = base + b"\r\n\r\n" + README.replace("\n", "\r\n").encode("ascii")
-                dst.writestr(f"{NAME}/{name}", data)
+                dst.writestr(f"{release}/{name}", data)
                 expected[name] = hashlib.sha256(data).digest()
             for name, path in REPLACEMENTS.items():
-                dst.write(path, f"{NAME}/{name}")
+                dst.write(path, f"{release}/{name}")
                 expected[name] = hashlib.sha256(path.read_bytes()).digest()
         with zipfile.ZipFile(candidate) as z:
             z.extractall(tmp / "extract")
-        package = tmp / "extract" / NAME
+        package = tmp / "extract" / release
         actual = {f.name: hashlib.sha256(f.read_bytes()).digest() for f in package.iterdir()}
         if actual != expected:
             raise ValueError("Extracted candidate does not match the manifest or file hashes")
         for mode in ("0", "1"):
             env = dict(os.environ, UPPE_NL_FTZ=mode, UPPE_HANKEL_FTZ="1", UPPE_NL_PROFILE="0",
+                       UPPE_NL_SKIP_ZERO_PLASMA="1" if args.skip_zero else "0",
                        UPPE_NL_DENORMAL_DIAG="0")
             print(f"Extracted candidate: selftest.bat with UPPE_NL_FTZ={mode}", flush=True)
             subprocess.run(["cmd.exe", "/d", "/c", "selftest.bat"], cwd=package, env=env, check=True)
-        os.replace(candidate, ZIP)
-    print(f"{ZIP.name}: SHA-256 {hashlib.sha256(ZIP.read_bytes()).hexdigest()}")
+        os.replace(candidate, target)
+    print(f"{target.name}: SHA-256 {hashlib.sha256(target.read_bytes()).hexdigest()}")
 
 
 if __name__ == "__main__":

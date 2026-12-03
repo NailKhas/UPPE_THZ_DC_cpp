@@ -147,19 +147,43 @@ class Stub {
    if(Array.IndexOf(a,"--threads-info") >= 0) return 0;
    Func<string,string> arg = k => a[Array.IndexOf(a,k)+1];
    Func<string,string> env = Environment.GetEnvironmentVariable;
-   if(env("UPPE_HANKEL_FTZ")!="1" || env("UPPE_NL_PROFILE")!=null || env("UPPE_NL_DENORMAL_DIAG")!=null ||
+   if(env("UPPE_HANKEL_FTZ")!="1" || env("UPPE_NL_PROFILE")!=env("STUB_PROFILE") || env("UPPE_NL_DENORMAL_DIAG")!=null ||
+      env("OMP_DYNAMIC")!="FALSE" ||
       arg("--threads")!="40" || arg("--affinity")!="cores" || arg("--thz-radius-mm")!="22.5" ||
       arg("--ne-dz-max")!="2.2e14" || !File.Exists("N2.dat")) return 21;
    var mode=env("UPPE_NL_FTZ")??"inherited";
+   var skip=env("UPPE_NL_SKIP_ZERO_PLASMA");
+   bool experiment=env("STUB_EXPERIMENT")=="skip";
    var dir=arg("--out-dir");
-   if(Path.GetFileName(dir)!=(mode=="0"?"off":mode=="1"?"on":"inherited")) return 22;
+   var arm=experiment?skip:mode;
+   if((experiment?mode!="0":skip!="0") || Path.GetFileName(dir)!=(arm=="0"?"off":arm=="1"?"on":"inherited")) return 22;
+   if(arg("--resume")!=env("STUB_INPUT") || arg("--checkpoint")!=Path.Combine(dir,"out.bin")) return 24;
    var bytes=File.ReadAllBytes(arg("--resume"));
    try { using(var f=File.Open(arg("--resume"),FileMode.Open,FileAccess.Write)){} return 23; }
    catch(IOException) {}
-   File.AppendAllText(Path.Combine(dir,"res","Imax.dat"), "test-only suffix");
+   var history=Path.Combine(dir,"res","Imax.dat");
+   if(File.ReadAllText(history).Contains("test-only suffix")) return 25;
+   File.AppendAllText(history, "test-only suffix");
+   var fault=env("STUB_FAULT");
+   for(long s=BitConverter.ToInt64(bytes,40); s<long.Parse(arg("--max-steps")); ++s) {
+     Console.WriteLine(" Step {0}",s);
+     if(env("UPPE_NL_PROFILE")!="1") continue;
+     for(int rk=1; rk<=2; ++rk) {
+       bool inject=skip=="1" && rk==2 && s==long.Parse(arg("--max-steps"))-1;
+       if(inject && fault=="missing") continue;
+       int j=skip=="1"?3:10, o=skip=="1"?2:10;
+       Console.Write(" NL diagnostics: rk={0} R_nl=10 threads=40 ionized_rows=5 skip_zero_plasma={1}",rk,skip);
+       Console.Write(" current_source_rows=3 ohm_rows=2 fft_ifft_calls=10 fft_P_calls=10");
+       Console.Write(" fft_J_calls={0} fft_Ohm_calls={1} skipped_current_rows={2}",j,o,10-j);
+       Console.Write(" skipped_fft_J={0} skipped_fft_Ohm={1}",10-j,10-o);
+       if(inject && fault=="split") Console.WriteLine();
+       Console.WriteLine(" fft_calls={0} wall_s=1.2",20+j+o+(inject && fault=="count"?1:0));
+     }
+   }
    BitConverter.GetBytes(long.Parse(arg("--max-steps"))).CopyTo(bytes,40);
    File.WriteAllBytes(arg("--checkpoint"), bytes);
    int n = mode=="0"?0:40;
+   Console.WriteLine(" NL skip_zero_plasma={0}",skip);
    Console.WriteLine(" NL FTZ/DAZ: requested={0}, threads=40",mode);
    Console.WriteLine(" NL MXCSR active: ftz={0}/40 daz={0}/40 underflow_mask=40/40",n);
    Console.WriteLine(" NL MXCSR restored: 40/40");
@@ -170,36 +194,84 @@ class Stub {
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell runner")
 class WindowsRunner(unittest.TestCase):
-    def test_three_native_processes(self):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix="FTZ path ")
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.d = d = Path(cls.temp.name)
         csc = Path(os.environ["SystemRoot"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-        with tempfile.TemporaryDirectory(prefix="FTZ path ") as td:
-            d = Path(td)
-            (d/"stub.cs").write_text(STUB)
-            subprocess.run([str(csc), "/nologo", "/out:uppe_thz_dc.exe", "stub.cs"], cwd=d, check=True)
-            fixture(d/"frozen", 3)
-            ck = d/"frozen/out.bin"
-            digest = hashlib.sha256(ck.read_bytes()).digest()
-            for f in ("N2.dat","O2.dat"):
-                (d/f).touch()
-            env = dict(os.environ, UPPE_NL_PROFILE="1", UPPE_NL_DENORMAL_DIAG="1", UPPE_NL_FTZ="invalid")
-            cmd = ["powershell.exe","-NoProfile","-ExecutionPolicy","Bypass","-File", str(TOOLS/"ab_nl_ftz.ps1"),
-                   "-Package",td,"-Checkpoint",str(ck),"-SourceOut",str(d/"frozen"),"-Work",str(d/"ab run"),
-                   "-Steps","5","-Reverse"]
-            def invoke():
-                return subprocess.run(cmd, capture_output=True, cwd=d, env=env)
-            p = invoke()
-            self.assertEqual(p.returncode, 0, (p.stdout,p.stderr))
-            self.assertLess(p.stdout.index(b"on :"), p.stdout.index(b"off :"))
-            self.assertEqual(hashlib.sha256(ck.read_bytes()).digest(), digest)
-            for label, stop in (("off",9),("on",9),("inherited",5)):
-                run = d/"ab run"/label
-                self.assertEqual(bc.read_fields(run/"out.bin")[0]["iz"], stop)
-                self.assertIn("separate stderr", (run/"stderr.txt").read_text())
-                self.assertFalse((run/"res/kw_THz/Z8503.kwb").exists())
-            self.assertNotEqual(invoke().returncode, 0)  # refuses reuse
-            cmd[cmd.index(str(d/"ab run"))] = str(d/"another")
-            (d/"frozen/res/Imax.dat").write_text("85.08 999 2\n")
-            self.assertNotEqual(invoke().returncode, 0)  # mismatched source history
+        (d/"stub.cs").write_text(STUB)
+        subprocess.run([str(csc), "/nologo", "/out:uppe_thz_dc.exe", "stub.cs"], cwd=d, check=True)
+        for f in ("N2.dat","O2.dat"):
+            (d/f).touch()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=self.d)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.source = self.root/"frozen"
+        fixture(self.source, 3)
+        self.ck = self.source/"out.bin"
+        self.digest = hashlib.sha256(self.ck.read_bytes()).digest()
+        self.history = (self.source/"res"/"Imax.dat").read_bytes()
+
+    def invoke(self, work, *flags, fault=None):
+        env = dict(os.environ, UPPE_NL_PROFILE="1", UPPE_NL_DENORMAL_DIAG="1", UPPE_NL_FTZ="invalid",
+                   UPPE_NL_SKIP_ZERO_PLASMA="invalid", STUB_INPUT=str(self.ck))
+        env.pop("STUB_PROFILE", None)
+        if "-SkipZero" in flags:
+            env.update(STUB_EXPERIMENT="skip", STUB_PROFILE="1" if "-Profile" in flags else "0")
+        else:
+            env["STUB_EXPERIMENT"] = "ftz"
+        env["STUB_FAULT"] = fault or ""
+        cmd = ["powershell.exe","-NoProfile","-ExecutionPolicy","Bypass","-File", str(TOOLS/"ab_nl_ftz.ps1"),
+               "-Package",str(self.d),"-Checkpoint",str(self.ck),"-SourceOut",str(self.source),"-Work",str(work),
+               "-Steps","5",*flags]
+        return subprocess.run(cmd, capture_output=True, cwd=self.d, env=env)
+
+    def check_arms(self, work, arms):
+        self.assertEqual(hashlib.sha256(self.ck.read_bytes()).digest(), self.digest)
+        self.assertEqual((self.source/"res/Imax.dat").read_bytes(), self.history)
+        for label, stop in arms:
+            run = work/label
+            self.assertEqual(bc.read_fields(run/"out.bin")[0]["iz"], stop)
+            self.assertIn("separate stderr", (run/"stderr.txt").read_text())
+            self.assertEqual((run/"res/Imax.dat").read_bytes(), self.history + b"test-only suffix")
+            self.assertFalse((run/"res/kw_THz/Z8503.kwb").exists())
+
+    def test_three_native_processes(self):
+        work = self.root/"ab run"
+        p = self.invoke(work, "-Reverse")
+        self.assertEqual(p.returncode, 0, (p.stdout,p.stderr))
+        self.assertLess(p.stdout.index(b"on :"), p.stdout.index(b"off :"))
+        self.check_arms(work, (("off",9),("on",9),("inherited",5)))
+        self.assertNotEqual(self.invoke(work).returncode, 0)  # refuses reuse
+        (self.source/"res/Imax.dat").write_text("85.08 999 2\n")
+        self.assertNotEqual(self.invoke(self.root/"another").returncode, 0)
+
+    def test_strict_skip_pairs(self):
+        for profile in (True, False):
+            with self.subTest(profile=profile):
+                work = self.root/("profile" if profile else "quiet reverse")
+                p = self.invoke(work, "-SkipZero", "-Profile" if profile else "-Reverse")
+                self.assertEqual(p.returncode, 0, (p.stdout,p.stderr))
+                self.assertEqual(p.stdout.index(b"off :") < p.stdout.index(b"on :"), profile)
+                self.assertFalse((work/"inherited").exists())
+                self.check_arms(work, (("off",9),("on",9)))
+                for arm, skip in (("off",0),("on",1)):
+                    cmd = (work/arm/"command.txt").read_text()
+                    self.assertIn("UPPE_NL_FTZ=0\n", cmd)
+                    self.assertIn(f"UPPE_NL_SKIP_ZERO_PLASMA={skip}\n", cmd)
+                    self.assertIn(f"UPPE_NL_PROFILE={int(profile)}\n", cmd)
+
+    def test_reject_bad_rk_records(self):
+        for fault, error in (("count", b"Invalid RK/skip/FFT counters"),
+                             ("split", b"Missing fft_calls"), ("missing", b"Missing paired RK diagnostics")):
+            with self.subTest(fault=fault):
+                p = self.invoke(self.root/fault, "-SkipZero", "-Profile", "-Reverse", fault=fault)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(error, p.stderr)
+                self.assertFalse((self.root/fault/"off").exists())
 
 
 if __name__ == "__main__":

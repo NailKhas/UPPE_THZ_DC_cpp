@@ -875,6 +875,8 @@ RunStatus run_simulation(const RunConfig& cfg) {
       });
     }
     const bool fluence = static_cast<bool>(snap);
+    // Distinguish the expensive full inverse Hankel from kw-only and ordinary steps in A/B logs.
+    std::printf(" THz outputs: full_snapshot=%d kw_THz=%d\n", int(fluence), int(kw_due));
 
     // Ebuf = E_THz; HnkThread(E_THz, Ebuf) on the first `rows` rows.
     auto thz_to_r = [&](int rows) {
