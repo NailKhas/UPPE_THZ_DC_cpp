@@ -10,7 +10,7 @@
 
 namespace uppe::nl_diag {
 
-enum Phase { ifft, merge, medium, current, fft_P, fft_J, fft_Ohm, gather_source, phase_count };
+enum Phase { ifft, merge, medium, current, fft_P, fft_J, fft_Ohm, copy, gather_source, phase_count };
 enum Buffer { thz_r, et, inverse, merged, P, Ppl, dJ_dt, Ohm, spec_P, spec_J, spec_Ohm,
               k_thz, k_opt, buffer_count };
 
@@ -67,7 +67,8 @@ struct Quiet {
   template<class F> void measure(Phase, F&& f) const { f(); }
   template<class F> void transform(F&& f) const { f(); }
   template<class T> void scan(Buffer, const T*, int) const {}
-  void ionized(bool) const {}
+  void sample_current(bool&, const double&) const {}
+  void row_activity(bool, bool) const {}
 };
 
 struct Probe {
@@ -75,7 +76,8 @@ struct Probe {
   unsigned expected = 0;
   std::array<double, phase_count> seconds{};
   std::array<Count, buffer_count> counts{};
-  long long fft_calls = 0, wrong_before = 0, wrong_after = 0, ionized_rows = 0;
+  long long fft_calls = 0, wrong_before = 0, wrong_after = 0;
+  int ionized_rows = 0, photocurrent_rows = 0;
   double start() const { return profile ? omp_get_wtime() : 0.; }
   void finish(Phase p, double start_time) { if (profile) seconds[p] += omp_get_wtime() - start_time; }
   template<class F> void measure(Phase p, F&& f) {
@@ -93,7 +95,18 @@ struct Probe {
   template<class T> void scan(Buffer b, const T* data, int n) {
     if (diagnose) for (int i = 0; i < n; ++i) counts[b].add(data[i]);
   }
-  void ionized(bool value) { ionized_rows += value; }
+  void sample_current(bool& seen, const double& J) const {
+    if (seen) return;
+    // Test stored bits so DAZ cannot hide a subnormal current, and ignore signed zeros and nonfinite values.
+    std::uint64_t bits;
+    std::memcpy(&bits, &J, sizeof(bits));
+    const auto magnitude = bits & 0x7fffffffffffffffULL;
+    seen = magnitude != 0 && magnitude < 0x7ff0000000000000ULL;
+  }
+  void row_activity(bool ionized, bool photocurrent) {
+    ionized_rows += ionized;
+    photocurrent_rows += photocurrent;
+  }
 };
 
 inline void report(const std::vector<Probe>& probes, int team, int rk, int nr, double wall) {
@@ -102,17 +115,25 @@ inline void report(const std::vector<Probe>& probes, int team, int rk, int nr, d
     const auto& p = probes[t];
     for (int i = 0; i < phase_count; ++i) sum.seconds[i] += p.seconds[i];
     for (int i = 0; i < buffer_count; ++i) sum.counts[i].combine(p.counts[i]);
-    sum.fft_calls += p.fft_calls; sum.ionized_rows += p.ionized_rows;
+    sum.fft_calls += p.fft_calls;
+    sum.ionized_rows += p.ionized_rows; sum.photocurrent_rows += p.photocurrent_rows;
     sum.wrong_before += p.wrong_before; sum.wrong_after += p.wrong_after;
   }
   std::ostringstream s;
   s << " NL diagnostics: rk=" << rk << " R_nl=" << nr << " ionized_rows=" << sum.ionized_rows
-    << " fft_calls=" << sum.fft_calls << " threads=" << team << " wall_s=" << wall << '\n';
+    << " photocurrent_rows=" << sum.photocurrent_rows << " fft_calls=" << sum.fft_calls
+    << " threads=" << team << " wall_s=" << wall << '\n';
   if (probes[0].profile) {
-    const char* const names[] = {"ifft","merge","medium","current","fft_P","fft_J","fft_Ohm","gather_source"};
-    for (int i = 0; i < phase_count; ++i)
+    const char* const names[] = {"ifft","merge","medium","current","fft_P","fft_J","fft_Ohm","memcpy","gather_source"};
+    static_assert(sizeof(names) / sizeof(*names) == phase_count);
+    double measured = 0.;
+    for (int i = 0; i < phase_count; ++i) {
+      measured += sum.seconds[i];
       s << " NL profile " << names[i] << ": thread_s=" << sum.seconds[i]
         << " mean_thread_s=" << sum.seconds[i] / team << '\n';
+    }
+    const double mean = measured / team;
+    s << " NL profile total: mean_measured_s=" << mean << " wall_minus_mean_s=" << wall - mean << '\n';
   }
   if (probes[0].diagnose) {
     const char* const names[] = {"thz_r","et","E1_ifft","E1_merged","P","Ppl_source","dJ_dt","Ohm",

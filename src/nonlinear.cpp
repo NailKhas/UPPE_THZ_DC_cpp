@@ -123,15 +123,18 @@ inline double medium_response(double* E1, double* Ppl, double* Ohm, int N, doubl
   const double current_start = obs.start();
   const double nu = c::omega_collide;
   double J = 0.0;
+  bool has_current = false;
   for (int it = 0; it < N - 1; ++it) {
     const double dJ = Ppl[it] - nu * J;
     double JBuff = J + dt * dJ;
     JBuff = Ppl[it + 1] - nu * JBuff;
     J = J + dt * (dJ + JBuff) / 2.0;
+    obs.sample_current(has_current, J);
     Ppl[it] = dJ;
   }
   Ppl[N - 1] = Ppl[N - 2];
   obs.finish(nl_diag::current, current_start);
+  obs.row_activity(Ne_crt > 0, has_current);
   return Ne_crt;
 }
 
@@ -165,7 +168,6 @@ long long thz_row(const NonlinearInputs& in, NonlinearWorkspace& ws, const IonTa
   long long nclamp = 0;
   const double Ne_crt = medium_response(E1, Ppl, Ohm, N, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp, obs);
   if (Ne_crt > in.ne_max[ir]) in.ne_max[ir] = Ne_crt;
-  obs.ionized(Ne_crt > 0);
   obs.scan(nl_diag::P, E1, N);
   obs.scan(nl_diag::dJ_dt, Ppl, N);
   obs.scan(nl_diag::Ohm, Ohm, N);
@@ -176,16 +178,16 @@ long long thz_row(const NonlinearInputs& in, NonlinearWorkspace& ws, const IonTa
   obs.measure(nl_diag::fft_P, forward);  // P is already in fft.time()
   obs.scan(nl_diag::spec_P, fft.spec(), N / 2 + 1);
   obs.measure(nl_diag::gather_source, [&] { gather_bins(fft, tf, bP); });
-  obs.measure(nl_diag::fft_J, [&] {
+  obs.measure(nl_diag::copy, [&] {
     std::memcpy(fft.time(), Ppl, sizeof(double) * static_cast<std::size_t>(N));
-    forward();
   });
+  obs.measure(nl_diag::fft_J, forward);
   obs.scan(nl_diag::spec_J, fft.spec(), N / 2 + 1);
   obs.measure(nl_diag::gather_source, [&] { gather_bins(fft, tf, bL); });
-  obs.measure(nl_diag::fft_Ohm, [&] {
+  obs.measure(nl_diag::copy, [&] {
     std::memcpy(fft.time(), Ohm, sizeof(double) * static_cast<std::size_t>(N));
-    forward();
   });
+  obs.measure(nl_diag::fft_Ohm, forward);
   obs.scan(nl_diag::spec_Ohm, fft.spec(), N / 2 + 1);
 
   // kbuf(nt_all/2) = 0; the THz window of kbuf goes to k_THz and is zeroed before sampling k.

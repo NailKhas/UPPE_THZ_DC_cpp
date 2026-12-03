@@ -308,7 +308,7 @@ void diagnostics_case() {
   p.thz_call(out);
   const auto text = log.text.str();
   auto has = [&](const std::string& part) { return text.find(part) != std::string::npos; };
-  CHECK(has("rk=2 R_nl=6 ionized_rows=0 fft_calls=24 threads=2 wall_s="));
+  CHECK(has("rk=2 R_nl=6 ionized_rows=0 photocurrent_rows=0 fft_calls=24 threads=2 wall_s="));
   CHECK(has("calls=24 control_mismatch_before=0 control_mismatch_after=0"));
   CHECK(has("thz_r: components=" + std::to_string(2 * rows * p.tf.nqT) + " subnormal=2 "));
   CHECK(has("et: components=" + std::to_string(rows * p.tf.ntO) + " subnormal=1 "));
@@ -316,8 +316,20 @@ void diagnostics_case() {
     CHECK(has("NL bits " + name + ": components=" + std::to_string(rows * p.tf.nt_all) + " "));
   for (const std::string name : {"FFT_P", "FFT_J", "FFT_Ohm"})
     CHECK(has("NL bits " + name + ": components=" + std::to_string(rows * (p.tf.nt_all + 2)) + " "));
-  for (const std::string name : {"ifft","merge","medium","current","fft_P","fft_J","fft_Ohm","gather_source"})
+  for (const std::string name : {"ifft","merge","medium","current","fft_P","fft_J","fft_Ohm","memcpy","gather_source"})
     CHECK(has("NL profile " + name + ": thread_s="));
+  CHECK(has("NL profile total: mean_measured_s=") && has("wall_minus_mean_s="));
+
+  // Two ionizing rows among quiet ones, with profiling enabled but no buffer scans.
+  env("UPPE_NL_DENORMAL_DIAG", nullptr);
+  for (int r : {1, 4}) p.et[r * p.tf.ntO + p.tf.ntO / 2] = 3.;
+  log.text.str("");
+  p.thz_call(out);
+  const auto profile = log.text.str();
+  CHECK(profile.find("rk=2 R_nl=6 ionized_rows=2 photocurrent_rows=2 fft_calls=24") != std::string::npos);
+  CHECK(profile.find("NL profile memcpy: thread_s=") != std::string::npos);
+  CHECK(profile.find("NL bits ") == std::string::npos);
+  for (int r = 0; r < rows; ++r) CHECK((out.ne[r] > 0) == (r == 1 || r == 4));
 
   nl_diag::Count counts;
   counts.add(-0.0); counts.add(tiny); counts.add(-tiny); counts.add(std::numeric_limits<double>::min());

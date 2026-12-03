@@ -36,12 +36,19 @@ overrides restore MXCSR before returning. Optical NL and Hankel are independent.
 The first THz NL call reports actual worker modes; inherited need not mean off.
 
 Optional diagnostics in cmd.exe (separate runs; disable both for timing):
-  rem Eight phases; thread_s is not elapsed wall time.
+  rem Nine phases per THz RK stage, with separate FFT and memcpy timings.
   set "UPPE_NL_PROFILE=1"
   rem Bitwise scans of all active rows; expensive on the full grid.
   set "UPPE_NL_DENORMAL_DIAG=1"
 Set either variable to 0 or unset it to disable. The FFT MXCSR checks observe
 the calling thread at the FFT boundary, not the library's internal arithmetic.
+wall_s is elapsed NL time per RK stage; thread_s is summed over workers.
+Sum mean_thread_s over phases for mean_measured_s. wall_minus_mean_s also
+includes worker imbalance, unmeasured work and any enabled diagnostic scans.
+For a step, sum each timing across its RK stages. The two row counts are per
+stage: ionized_rows counts final Ne > 0, photocurrent_rows counts rows with
+any finite nonzero integrated J (the FFT uses dJ/dt). Copies between internal
+buffers are in memcpy; preparation inside centered_backward is in ifft.
 See ab_nl_ftz.txt for the isolated checkpoint A/B and results comparison.
 """
 
