@@ -279,7 +279,12 @@ void environment() {
   Output out(p.tf);
   env("UPPE_NL_PROFILE", "1");
   Capture log;
-  p.thz_call(out);  // unset switch: all four transforms, even for zero rows
+  p.thz_call(out);  // unset switch: only the THz inverse FFT and Kerr FFT on zero rows
+  expect_fields(log.text.str(), "NL diagnostics:", {{"skip_zero_plasma", 1}, {"fft_calls", 2 * rows},
+                                                     {"skipped_fft_J", rows}, {"skipped_fft_Ohm", rows}});
+  env("UPPE_NL_SKIP_ZERO_PLASMA", "0");
+  log.text.str("");
+  p.thz_call(out);
   expect_fields(log.text.str(), "NL diagnostics:", {{"skip_zero_plasma", 0}, {"fft_calls", 4 * rows}});
   for (const char* bad : {"2", "01", " 1", "true"}) {
     env("UPPE_NL_SKIP_ZERO_PLASMA", bad);
@@ -508,6 +513,7 @@ void physics_case() {
 }
 
 void diagnostics_case() {
+  env("UPPE_NL_SKIP_ZERO_PLASMA", "0");  // exercise scans of all four baseline transforms
   env("UPPE_NL_FTZ", "1");
   env("UPPE_NL_PROFILE", "1");
   env("UPPE_NL_DENORMAL_DIAG", "1");

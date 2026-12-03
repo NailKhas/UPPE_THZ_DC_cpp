@@ -56,9 +56,10 @@ See ab_nl_ftz.txt for the isolated checkpoint A/B and results comparison.
 
 Strict zero-plasma skip (THz NL only)
 ------------------------------------
-UPPE_NL_SKIP_ZERO_PLASMA defaults to 0; set to 1 to skip Heun and/or the
-plasma FFTs only when their respective discrete sources are identically
-zero. The inverse THz FFT and forward Kerr FFT still run for every row.
+Normal runs and resumes skip Heun and/or the plasma FFTs by default when
+their respective discrete sources are identically zero. Set
+UPPE_NL_SKIP_ZERO_PLASMA=0 to disable the skip, or 1 to enable it explicitly.
+The inverse THz FFT and forward Kerr FFT still run for every row.
 No new threshold, checkpoint format or change to the launchers.
 See ab_skip_zero.txt for the two paired experiments on the compute server.
 """
@@ -111,8 +112,8 @@ def main():
             raise ValueError("Extracted candidate does not match the manifest or file hashes")
         for mode in ("0", "1"):
             env = dict(os.environ, UPPE_NL_FTZ=mode, UPPE_HANKEL_FTZ="1", UPPE_NL_PROFILE="0",
-                       UPPE_NL_SKIP_ZERO_PLASMA="1" if args.skip_zero else "0",
                        UPPE_NL_DENORMAL_DIAG="0")
+            env.pop("UPPE_NL_SKIP_ZERO_PLASMA", None)  # exercise the shipped default, regardless of build host env
             print(f"Extracted candidate: selftest.bat with UPPE_NL_FTZ={mode}", flush=True)
             subprocess.run(["cmd.exe", "/d", "/c", "selftest.bat"], cwd=package, env=env, check=True)
         os.replace(candidate, target)

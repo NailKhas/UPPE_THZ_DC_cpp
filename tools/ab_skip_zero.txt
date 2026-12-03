@@ -30,6 +30,7 @@ Windows PowerShell 4+, on the otherwise idle 40-core server. Edit these paths:
   & $run @argsAB -Work "$ab\skip-profile-reverse" -Profile -Reverse
 
 off/ and on/ ALWAYS mean UPPE_NL_SKIP_ZERO_PLASMA=0 and 1, respectively.
+Normal runs (including resume.bat) default to on when the variable is unset.
 Both force UPPE_NL_FTZ=0 (FTZ/DAZ off), Hankel FTZ=1, denormal scan off,
 OMP_DYNAMIC=FALSE, 40 pinned workers. -Profile sets UPPE_NL_PROFILE=1 for
 both; omitting it sets 0 for both in this experiment. Without -SkipZero the
@@ -97,4 +98,4 @@ This reporting floor does NOT filter the solver, spectra or norm metrics.
 Intermediate RK sources are covered by the row tests, not saved in out.bin.
 Strict skipping should agree exactly or at rounding/signed-zero level. A
 completed run/report is not a numerical pass or an acceleration claim:
-inspect differences and missing samples before enabling anything by default.
+inspect differences and missing samples when interpreting the comparison.

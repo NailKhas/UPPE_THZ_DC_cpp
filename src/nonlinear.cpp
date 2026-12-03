@@ -239,7 +239,7 @@ long long nonlinear_response(const NonlinearInputs& in, NonlinearWorkspace& ws) 
   const int mode = fp::ftz_mode("UPPE_NL_FTZ");
   const bool profile = fp::env_mode("UPPE_NL_PROFILE") == 1;
   const bool diagnose = fp::env_mode("UPPE_NL_DENORMAL_DIAG") == 1;
-  const bool skip_zero = fp::env_mode("UPPE_NL_SKIP_ZERO_PLASMA") == 1;
+  const bool skip_zero = fp::env_mode("UPPE_NL_SKIP_ZERO_PLASMA") != 0;  // unset or 1: skip; 0: baseline
   const bool observe = profile || diagnose;
   const double start = observe ? omp_get_wtime() : 0.;
   const IonTables tab = ion_tables(*in.ph);
