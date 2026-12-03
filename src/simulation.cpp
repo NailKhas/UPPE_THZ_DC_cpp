@@ -524,8 +524,9 @@ RunStatus run_simulation(const RunConfig& cfg) {
   }
 
   // JefThread_THz; z_stage (in units of Ldifr) is where this RK stage samples the external field.
-  auto run_nonlinear = [&](double step, double z_stage) {
+  auto run_nonlinear = [&](double step, double z_stage, int rk_stage) {
     nl.dz = step;
+    nl.rk_stage = rk_stage;
     nl.dc = dc_field(ph, z_stage * c::Ldifr);
     nl.nr = nrNl;
     timed(pt.nl, [&] { count_clamped(nonlinear_response(nl, *nlws)); });
@@ -935,7 +936,7 @@ RunStatus run_simulation(const RunConfig& cfg) {
     });
 
     // First RK stage, field at z
-    run_nonlinear(dz, z);
+    run_nonlinear(dz, z, 1);
     timed(pt.io, [&] { plasma_diagnostics(snap, z_pos, dc_field_kV(z * c::Ldifr)); });
     to_kr_and_divide();
 
@@ -947,7 +948,7 @@ RunStatus run_simulation(const RunConfig& cfg) {
       hankel_spectral(HO, HankelInput{E_O.data(), K_O.data(), .5, nrO}, W_O.data(), nrNl, nqO, hcO, nullptr);
     });
     timed(pt.fft, [&] { spectra_to_time(W_O.data(), nrNl, nqO, Et_O.data(), ntO, fftO); });
-    run_nonlinear(dz, z_dc2);
+    run_nonlinear(dz, z_dc2, 2);
     to_kr_and_divide();
 
     timed(pt.lin, [&] {

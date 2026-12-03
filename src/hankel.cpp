@@ -1,47 +1,13 @@
 #include "hankel.hpp"
 
-#include <cstdlib>
 #include <cstring>
-#include <immintrin.h>
 #include <stdexcept>
 
 #include "bessel.hpp"
 #include "blas.hpp"
+#include "ftz.hpp"
 
 namespace uppe {
-
-namespace {
-
-constexpr unsigned kFtzDazMask = 0x8040u;
-
-// -1: preserve the calling thread's mode, 0: disable FTZ/DAZ, 1: enable FTZ/DAZ.
-int hankel_ftz_mode() {
-  const char* value = std::getenv("UPPE_HANKEL_FTZ");
-  if (!value) return -1;
-  if (std::strcmp(value, "0") == 0) return 0;
-  if (std::strcmp(value, "1") == 0) return 1;
-  throw std::invalid_argument("UPPE_HANKEL_FTZ must be 0 or 1");
-}
-
-class ScopedFtzDaz {
- public:
-  explicit ScopedFtzDaz(int mode) noexcept : old_(_mm_getcsr()), changed_(mode >= 0) {
-    if (changed_) _mm_setcsr(mode == 1 ? old_ | kFtzDazMask : old_ & ~kFtzDazMask);
-  }
-
-  ~ScopedFtzDaz() noexcept {
-    if (changed_) _mm_setcsr(old_);
-  }
-
-  ScopedFtzDaz(const ScopedFtzDaz&) = delete;
-  ScopedFtzDaz& operator=(const ScopedFtzDaz&) = delete;
-
- private:
-  unsigned old_;
-  bool changed_;
-};
-
-}  // namespace
 
 HankelMatrix make_hankel(const std::vector<double>& roots, int nR) {
   if (nR < 3 || static_cast<int>(roots.size()) < nR) throw std::invalid_argument("make_hankel: not enough roots");
@@ -78,11 +44,11 @@ void hankel_spectral(const HankelMatrix& H, const HankelInput& in, cplx* out, in
   double* outd = reinterpret_cast<double*>(out);
   const int ldo = 2 * nq;
   const std::size_t snq = static_cast<std::size_t>(nq);
-  const int ftz_mode = hankel_ftz_mode();
+  const int ftz_mode = fp::ftz_mode("UPPE_HANKEL_FTZ");
 
 #pragma omp parallel
   {
-    const ScopedFtzDaz ftz_guard(ftz_mode);
+    const fp::ScopedFtzDaz ftz_guard(ftz_mode);
     std::vector<double> scratch(static_cast<std::size_t>(in.rows) * 2 * bw);
 #pragma omp for schedule(dynamic, 1)
     for (int blk = 0; blk < nblocks; ++blk) {

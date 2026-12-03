@@ -4,6 +4,7 @@ set(UPPE_TESTS
   test_hankel
   test_propagation
   test_nonlinear
+  test_nonlinear_ftz
   test_dc_profile
   test_first_step
   test_kw_output
@@ -25,11 +26,22 @@ endforeach()
 add_executable(bench_radial_hankel bench_radial_hankel.cpp)
 target_link_libraries(bench_radial_hankel PRIVATE uppe_core)
 
+# Manual production-size timing of JefThread_THz with and without FTZ/DAZ.
+add_executable(bench_nonlinear_ftz bench_nonlinear_ftz.cpp)
+target_link_libraries(bench_nonlinear_ftz PRIVATE uppe_core)
+
 add_test(NAME bessel COMMAND test_bessel)
 add_test(NAME fft COMMAND test_fft)
 add_test(NAME hankel COMMAND test_hankel)
 add_test(NAME propagation COMMAND test_propagation)
 add_test(NAME nonlinear COMMAND test_nonlinear)
+foreach(scenario IN ITEMS inherited off on invalid unmasked optical hankel physics diagnostics)
+  add_test(NAME nl_ftz_${scenario} COMMAND test_nonlinear_ftz ${scenario})
+  # Keep a fixed two-thread pool, including when a parent self-test sets OMP_NUM_THREADS.
+  # Intel/LLVM OpenMP must not replace worker-specific FP controls on parallel entry.
+  set_tests_properties(nl_ftz_${scenario} PROPERTIES PROCESSORS 2 TIMEOUT 120 SKIP_RETURN_CODE 77
+    ENVIRONMENT "OMP_DYNAMIC=FALSE;OMP_THREAD_LIMIT=2;KMP_INHERIT_FP_CONTROL=0")
+endforeach()
 add_test(NAME dc_profile COMMAND test_dc_profile)
 add_test(NAME first_step COMMAND test_first_step)
 add_test(NAME kw_output COMMAND test_kw_output)

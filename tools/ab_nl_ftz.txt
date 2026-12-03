@@ -1,0 +1,123 @@
+f100: serial THz nonlinear FTZ/DAZ A/B on Windows Server 2012 R2
+================================================================
+Use one NEW f100-6mJ-dc5cm-subnormal executable with the NL mode log, the
+normal package DLLs and N2.dat/O2.dat. No Python, compiler, extra profiler
+or PowerShell upgrade is needed on the server (Windows PowerShell 4+).
+Use the 40 physical cores exclusively; do not run the production solver
+or another benchmark concurrently.
+
+1. Prepare one stopped, known-good THz checkpoint and its *matching* output
+   directory (the directory ABOVE res). Prefer a few accepted THz steps,
+   with nonzero THz field. Do NOT use the known damaged old 89.98 cm file.
+   The production run must have stopped cleanly ("Checkpoint written");
+   keep a frozen copy of both from the same stop. Never mix a checkpoint
+   with later diagnostics. Do not edit checkpoint metadata or synthesize
+   missing histories. Leave room before 105.01 cm for all requested steps.
+
+2. Example: at a Windows PowerShell prompt, adjust these paths:
+
+   $pkg = 'D:\solver\f100-6mJ-dc5cm-subnormal'
+   $ck  = 'E:\frozen\thz-84-105.ckpt'
+   $src = 'E:\frozen\thz-84-105'
+   $ab  = 'E:\bench\f100-01'
+   $tools = $pkg
+   & "$tools\ab_nl_ftz.ps1" -Package $pkg -Checkpoint $ck -SourceOut $src -Work $ab -Steps 8 -ControlSteps 1
+
+   The ZIP contains the scripts next to the executable. If running the tools
+   from the source tree, set $tools to its tools directory instead.
+   Use a NEW Work directory on a volume with room for three
+   output checkpoints (about 4.3 GB each at f100), four copies of the
+   top-level res files, new snapshots and ~1 GB per crossed kw target per
+   arm. inputs.txt records the input SHA256, executable SHA256 and start
+   step S. The read-only input handle denies writes/deletes until all arms
+   finish. Run directories contain out.bin, log.txt, stderr.txt, command.txt,
+   and res. Nothing is written to the source result or input checkpoint.
+   On failure inspect the named log/stderr and use a NEW Work for a retry.
+
+   The script takes the exact flags from the f100 resume.bat (it does not
+   execute that batch file): z0=24.18, thz-start=84, z-max=105.01, max-dz=0.1,
+   ne-dz-max=2.2e14, dc-z-ref=92.05, thz-radius-mm=22.5 (NOT 22.501 from
+   the grid log), kw-z=85,86,...,105, kw-format=bin, nl-eps=1e-9, package
+   working/data directory, fixed optical grid, original snapshot cadence
+   and nl_pad default. Each process receives --threads 40 --affinity cores;
+   the worker pinning log must confirm physical cores. Hankel FTZ stays at 1.
+   UPPE_NL_PROFILE and UPPE_NL_DENORMAL_DIAG are absent. NL FTZ alone is 0
+   then 1, then ABSENT for the short inherited control. The caller's
+   environment is restored. --max-steps is absolute: S+Steps for both arms,
+   S+ControlSteps for the control. Exit 75 AND the expected checkpoint step
+   are required. Exit 0 means the final plane was reached (not an A/B stop).
+
+   Resume appends to Imax, Nemax, Energy, Den, DC, Plasma, IonFront,
+   snapshots.txt and radial.dat; it does not regenerate the static axes or
+   grid description. The script freezes all top-level res files once, then
+   makes independent writable copies for every arm. Old snapshot/kw payload
+   subdirectories are intentionally NOT copied; old snapshot ledger entries
+   therefore describe the frozen source, not local payloads. The solver
+   creates fresh subdirectories and writes only newly due files. These are
+   benchmark results, not full production archives.
+
+   The script checks header version/length, stage, fixed f100 metadata and
+   scalar tail including last diagnosed z, Imax, linear density and qe.
+   The native loader, not the script, verifies the input's native checksum,
+   grid/focus/DC/kw schedule and v10 Ne*dz metadata. V8/V9 are readable
+   legacy layouts but lack the stored previous Ne and step-cap state; use
+   v10 when testing continuation of the real capped trajectory. No header
+   check proves that a finite, checksummed state is physically trustworthy.
+
+3. Compare in place OR copy off/, on/ and inherited/ (including out.bin,
+   log.txt, resume-info.txt and res) to an analysis machine. resume-info.txt
+   records S, the input kw cursor and the length of the copied snapshot
+   ledger. Use 64-bit Python 3.8+ and NumPy
+   (e.g. Python 3.9/NumPy 1.24); keep kw_spectrum.py beside bench_compare.py.
+   NumPy is needed for analysis only. Example on the analysis machine:
+
+   python "$tools\bench_compare.py" "off=$ab\off" "on=$ab\on" --server --control "$ab\inherited" --out "$ab\summary.md"
+
+   Check requested/team, before/active/restored MXCSR in the report. An
+   inherited state may already have FTZ/DAZ set: 0 vs 1 alone is NOT gain
+   vs default. The short control compares common-prefix scalars/snapshots
+   to off; different terminal planes are not compared as complex fields.
+   For a direct equal-length inherited/forced field comparison choose
+   -ControlSteps equal to -Steps, or run another short equal-length set.
+   This is a default-mode check, not an old-vs-new binary regression test.
+
+   Step IDs are pre-advance; full-precision cm come from Imax.dat, not
+   single-precision rounded stdout. Only matched step sequences/planes
+   contribute; divergence beyond 1e-10 cm refuses the comparison (inspect
+   dz, previous Ne, R_nl and snapshot/kw schedules). Timing drops exactly
+   the first step, including for a one-step arm (no timing estimate).
+   NL covers both RK stages including NL's internal FFTs. Speedups are
+   ratios of medians; compare NL first, not just snapshot-sensitive total
+   wall time. NL/R_nl is seconds per active row for both RK stages.
+
+   Accuracy uses all newly computed planes, including warm-up. Check FP64
+   complex E_O/E_T scaled L2 and maximum errors (absolute when reference
+   is tiny; zero reference gives no relative norm), Energy range, Ne/Den,
+   Plasma.dat de and cumulative qe, optical fluence/plasma radial profiles,
+   outermost samples and available front diagnostics. No universal error
+   tolerance is asserted. Inspect absolute energy evolution and boundary
+   profiles; agreement alone does not establish physical convergence.
+   out.bin is checked for layout/length and fields for finiteness; offline
+   analysis does not recompute the native FNV checksum of output files.
+
+   kw files are named after the ACTUAL sampled plane, int(z_cm*100), not
+   the requested target. For example the first accepted plane past 85 cm
+   can produce Z8503.kwb. The .kwb stores positive-frequency FP32 |E|^2
+   and physical axes; it cannot substitute for the complex FP64 checkpoint.
+   The report compares all nodes and bins propagating nodes with sin(theta)
+   = kr/k. The integral is a cylindrical spectral-energy proxy,
+   sum |E|^2 kr dkr df in common units (not calibrated joules). The per-band
+   L2 errors expose weak frequency/angle regions; e.g. add
+   --freq-cuts 0.3,1,3,10,25 --angle-cuts 2,10,30 to use different bands.
+   If no plane crosses a kw target, no spectrum was measured; choose a
+   checkpoint/length crossing a target, do NOT change --kw-z to force one.
+
+4. Repeat on the same frozen inputs with the order reversed:
+
+   & "$tools\ab_nl_ftz.ps1" -Package $pkg -Checkpoint $ck -SourceOut $src -Work 'E:\bench\f100-02' -Steps 12 -Reverse
+
+   Use off as the comparison reference regardless of execution order.
+   Repeat at a verified developed-plasma checkpoint when available. Report
+   machine, binary/input hashes, z/step interval, medians/ranges and errors.
+   A speed change inside measurement noise or missing physical evidence is
+   inconclusive. The runner does not enable NL FTZ in production.

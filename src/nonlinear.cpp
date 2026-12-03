@@ -1,7 +1,10 @@
 #include "nonlinear.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
+
+#include "nl_diagnostics.hpp"
 
 namespace uppe {
 
@@ -69,9 +72,11 @@ IonTables ion_tables(const Physics& ph) {
 // Kerr polarization P, ionization, Ohm term and the photocurrent (Heun scheme).
 // P overwrites E1 in place (P(iit) depends only on E1(iit)); Ppl ends up holding dJ_dt.
 // Returns the final Ne; nclamp counts table lookups clamped to the last entry.
+template<class Observer>
 inline double medium_response(double* E1, double* Ppl, double* Ohm, int N, double dt, double DC, double I0,
-                              double RefOhm, const IonTables& tab, long long& nclamp,
+                              double RefOhm, const IonTables& tab, long long& nclamp, Observer& obs,
                               double* front = nullptr, double weight = 0.0) {
+  const double medium_start = obs.start();
   double* P = E1;
   double NeN2 = 0.0, NeO2 = 0.0;
   double VelInt_N2 = 0.0, VelInt_O2 = 0.0;
@@ -112,7 +117,10 @@ inline double medium_response(double* E1, double* Ppl, double* Ohm, int N, doubl
     Ppl[it] = Ne_crt * (E + DC);
   }
 
+  obs.finish(nl_diag::medium, medium_start);
+  obs.scan(nl_diag::Ppl, Ppl, N);
   // Ppl(iit) is replaced by dJ_dt(iit) once it is no longer needed.
+  const double current_start = obs.start();
   const double nu = c::omega_collide;
   double J = 0.0;
   for (int it = 0; it < N - 1; ++it) {
@@ -123,12 +131,13 @@ inline double medium_response(double* E1, double* Ppl, double* Ohm, int N, doubl
     Ppl[it] = dJ;
   }
   Ppl[N - 1] = Ppl[N - 2];
+  obs.finish(nl_diag::current, current_start);
   return Ne_crt;
 }
 
-}  // namespace
-
-long long nonlinear_response(const NonlinearInputs& in, NonlinearWorkspace& ws) {
+template<class Observer>
+long long thz_row(const NonlinearInputs& in, NonlinearWorkspace& ws, const IonTables& tab, int ir, int tid,
+                  Observer& obs) {
   const TimeFreq& tf = *in.tf;
   const Physics& ph = *in.ph;
   const int N = tf.nt_all;
@@ -136,44 +145,56 @@ long long nonlinear_response(const NonlinearInputs& in, NonlinearWorkspace& ws) 
   const int nqO = tf.nqO;
   const int ntO = tf.ntO;
   const int optStart = N / 2 - ntO / 2;
-  const IonTables tab = ion_tables(ph);
-  const int nthreads = static_cast<int>(ws.fft.size());
-  if (nthreads < max_threads()) throw std::runtime_error("nonlinear_response: workspace has too few threads");
-  std::vector<long long> clamped(nthreads, 0);
+  RealFFT& fft = *ws.fft[tid];
+  double* Ppl = ws.ppl[tid].data();
+  double* Ohm = ws.ohm[tid].data();
 
-#pragma omp parallel for schedule(dynamic, 1)
-  for (int ir = 0; ir < in.nr; ++ir) {
-    const int tid = thread_id();
-    RealFFT& fft = *ws.fft[tid];
-    double* Ppl = ws.ppl[tid].data();
-    double* Ohm = ws.ohm[tid].data();
-
-    // E1(t) = THz field on the nt_all grid plus the optical field in the central ntO window.
-    centered_backward(fft, in.thz_r + static_cast<std::size_t>(ir) * nqT, nqT);
-    double* E1 = fft.time();
-    const double* et = in.et + static_cast<std::size_t>(ir) * ntO;
+  // E1(t) = THz field on the nt_all grid plus the optical field in the central ntO window.
+  const cplx* thz = in.thz_r + static_cast<std::size_t>(ir) * nqT;
+  const double* et = in.et + static_cast<std::size_t>(ir) * ntO;
+  obs.scan(nl_diag::thz_r, thz, nqT);
+  obs.scan(nl_diag::et, et, ntO);
+  obs.measure(nl_diag::ifft, [&] { obs.transform([&] { centered_backward(fft, thz, nqT); }); });
+  double* E1 = fft.time();
+  obs.scan(nl_diag::inverse, E1, N);
+  obs.measure(nl_diag::merge, [&] {
     for (int t = 0; t < ntO; ++t) E1[optStart + t] += et[t];
+  });
+  obs.scan(nl_diag::merged, E1, N);
 
-    long long nclamp = 0;
-    const double Ne_crt = medium_response(E1, Ppl, Ohm, N, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp);
-    if (Ne_crt > in.ne_max[ir]) in.ne_max[ir] = Ne_crt;
+  long long nclamp = 0;
+  const double Ne_crt = medium_response(E1, Ppl, Ohm, N, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp, obs);
+  if (Ne_crt > in.ne_max[ir]) in.ne_max[ir] = Ne_crt;
+  obs.ionized(Ne_crt > 0);
+  obs.scan(nl_diag::P, E1, N);
+  obs.scan(nl_diag::dJ_dt, Ppl, N);
+  obs.scan(nl_diag::Ohm, Ohm, N);
 
-    cplx* bP = ws.binsP[tid].data();
-    cplx* bL = ws.binsL[tid].data();
-    fft.forward();  // P is already in fft.time()
-    gather_bins(fft, tf, bP);
+  cplx* bP = ws.binsP[tid].data();
+  cplx* bL = ws.binsL[tid].data();
+  auto forward = [&] { obs.transform([&] { fft.forward(); }); };
+  obs.measure(nl_diag::fft_P, forward);  // P is already in fft.time()
+  obs.scan(nl_diag::spec_P, fft.spec(), N / 2 + 1);
+  obs.measure(nl_diag::gather_source, [&] { gather_bins(fft, tf, bP); });
+  obs.measure(nl_diag::fft_J, [&] {
     std::memcpy(fft.time(), Ppl, sizeof(double) * static_cast<std::size_t>(N));
-    fft.forward();
-    gather_bins(fft, tf, bL);
+    forward();
+  });
+  obs.scan(nl_diag::spec_J, fft.spec(), N / 2 + 1);
+  obs.measure(nl_diag::gather_source, [&] { gather_bins(fft, tf, bL); });
+  obs.measure(nl_diag::fft_Ohm, [&] {
     std::memcpy(fft.time(), Ohm, sizeof(double) * static_cast<std::size_t>(N));
-    fft.forward();
+    forward();
+  });
+  obs.scan(nl_diag::spec_Ohm, fft.spec(), N / 2 + 1);
 
-    // kbuf(nt_all/2) = 0; the THz window of kbuf goes to k_THz and is zeroed before sampling k.
-    cplx* kT = in.k_thz + static_cast<std::size_t>(ir) * nqT;
+  // kbuf(nt_all/2) = 0; the THz window of kbuf goes to k_THz and is zeroed before sampling k.
+  cplx* kT = in.k_thz + static_cast<std::size_t>(ir) * nqT;
+  cplx* kO = in.k_opt + static_cast<std::size_t>(ir) * nqO;
+  obs.measure(nl_diag::gather_source, [&] {
     kT[0] = cplx(0.0, 0.0);
     for (int q = 1; q < nqT; ++q)
       kT[q] = kbuf_value(ph, in.dz, omega_all(tf, q), bP[q], centered_bin(fft, q), bL[q]);
-    cplx* kO = in.k_opt + static_cast<std::size_t>(ir) * nqO;
     for (int p = 0; p < nqO; ++p) {
       const int q = tf.ratio * p;
       if (q < nqT) {
@@ -182,9 +203,64 @@ long long nonlinear_response(const NonlinearInputs& in, NonlinearWorkspace& ws) 
         kO[p] = kbuf_value(ph, in.dz, omega_all(tf, q), bP[nqT + p], centered_bin(fft, q), bL[nqT + p]);
       }
     }
-    clamped[tid] += nclamp;
+  });
+  obs.scan(nl_diag::k_thz, kT, nqT);
+  obs.scan(nl_diag::k_opt, kO, nqO);
+  return nclamp;
+}
+
+}  // namespace
+
+long long nonlinear_response(const NonlinearInputs& in, NonlinearWorkspace& ws) {
+  const int mode = fp::ftz_mode("UPPE_NL_FTZ");
+  const bool profile = fp::env_mode("UPPE_NL_PROFILE") == 1;
+  const bool diagnose = fp::env_mode("UPPE_NL_DENORMAL_DIAG") == 1;
+  const bool observe = profile || diagnose;
+  const double start = observe ? omp_get_wtime() : 0.;
+  const IonTables tab = ion_tables(*in.ph);
+  const int nthreads = static_cast<int>(ws.fft.size());
+  if (nthreads < max_threads()) throw std::runtime_error("nonlinear_response: workspace has too few threads");
+  const bool log_state = !ws.mxcsr_reported || diagnose;
+  std::vector<nl_diag::State> states(log_state ? nthreads : 0);
+  std::vector<nl_diag::Probe> probes(observe ? nthreads : 0);
+  std::vector<long long> clamped(nthreads, 0);
+  std::atomic<bool> unsupported{false};
+  int team = 0;
+#pragma omp parallel
+  {
+    const int tid = thread_id();
+    if (!tid) team = omp_get_num_threads();
+    if (mode == 1) {
+      if (!(fp::csr() & fp::underflow_mask)) unsupported.store(true);
+      // Check the actual team of THIS invocation before any worker changes MXCSR or writes outputs.
+#pragma omp barrier
+    }
+    if (mode != 1 || !unsupported.load()) {
+      if (log_state) states[tid].before = fp::csr();
+      {
+        const fp::ScopedFtzDaz guard(mode);
+        if (log_state) states[tid].active = fp::csr();
+        nl_diag::Quiet quiet;
+        if (observe) {
+          probes[tid].profile = profile;
+          probes[tid].diagnose = diagnose;
+          probes[tid].expected = fp::csr();
+        }
+        long long local_clamped = 0;
+#pragma omp for schedule(dynamic, 1)
+        for (int ir = 0; ir < in.nr; ++ir) {
+          local_clamped += observe ? thz_row(in, ws, tab, ir, tid, probes[tid]) : thz_row(in, ws, tab, ir, tid, quiet);
+        }
+        clamped[tid] = local_clamped;
+      }
+      if (log_state) states[tid].after = fp::csr();
+    }
   }
 
+  if (unsupported.load()) throw std::runtime_error("UPPE_NL_FTZ=1 requires masked underflow on every THz NL thread");
+  const double wall = observe ? omp_get_wtime() - start : 0.;
+  if (log_state) { nl_diag::report_state(mode, states, team); ws.mxcsr_reported = true; }
+  if (observe) nl_diag::report(probes, team, in.rk_stage, in.nr, wall);
   long long total = 0;
   for (long long v : clamped) total += v;
   return total;
@@ -212,7 +288,8 @@ long long nonlinear_response_opt(const NonlinearInputs& in, NonlinearOptWorkspac
     std::memcpy(E1, in.et + static_cast<std::size_t>(ir) * ntO, sizeof(double) * static_cast<std::size_t>(ntO));
 
     long long nclamp = 0;
-    const double Ne_crt = medium_response(E1, Ppl, Ohm, ntO, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp,
+    nl_diag::Quiet quiet;
+    const double Ne_crt = medium_response(E1, Ppl, Ohm, ntO, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp, quiet,
                                            in.front ? (*in.front)[tid].data() : nullptr,
                                            in.front ? in.radial_weight[ir] : 0.0);
     if (Ne_crt > in.ne_max[ir]) in.ne_max[ir] = Ne_crt;

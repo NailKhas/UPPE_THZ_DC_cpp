@@ -12,6 +12,7 @@ namespace uppe {
 // Per-thread buffers for nonlinear_response; build once, reuse every call.
 struct NonlinearWorkspace {
   NonlinearWorkspace(const TimeFreq& tf, int nthreads);
+  bool mxcsr_reported = false;
   FftPool fft;                               // size nt_all
   std::vector<AlignedArray<double>> ppl;     // Ppl, then dJ/dt
   std::vector<AlignedArray<double>> ohm;
@@ -40,6 +41,7 @@ struct NonlinearInputs {
   const double* radial_weight = nullptr;  // 2*pi*N0*r*dr, cm^-1
   std::vector<std::vector<double>>* front = nullptr;  // per thread, optical ionization increment vs time
   double* ne_max = nullptr;     // in/out: Ne_max(r), updated with max
+  int rk_stage = 0;             // THz diagnostic label (0 for a standalone call)
 };
 
 // JefThread_THz. Returns how many ionization-table lookups were clamped to the last table entry
