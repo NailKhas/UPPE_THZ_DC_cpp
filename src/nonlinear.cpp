@@ -68,14 +68,19 @@ IonTables ion_tables(const Physics& ph) {
   return IonTables{ph.P_N2.data(), ph.P_O2.data(), c::ion_table_size - 1};
 }
 
+struct MediumResult {
+  double ne_final;
+  bool current_source_nonzero, ohm_nonzero;
+};
+
 // The time loop shared by JefThread and JefThread_THz on N samples of the real field E1:
 // Kerr polarization P, ionization, Ohm term and the photocurrent (Heun scheme).
 // P overwrites E1 in place (P(iit) depends only on E1(iit)); Ppl ends up holding dJ_dt.
-// Returns the final Ne; nclamp counts table lookups clamped to the last entry.
-template<class Observer>
-inline double medium_response(double* E1, double* Ppl, double* Ohm, int N, double dt, double DC, double I0,
-                              double RefOhm, const IonTables& tab, long long& nclamp, Observer& obs,
-                              double* front = nullptr, double weight = 0.0) {
+// Activity describes the pre-Heun sources of THIS row/stage, never the running maximum of Ne.
+template<bool SkipZero, class Observer>
+inline MediumResult medium_response(double* E1, double* Ppl, double* Ohm, int N, double dt, double DC, double I0,
+                                    double RefOhm, const IonTables& tab, long long& nclamp, Observer& obs,
+                                    double* front = nullptr, double weight = 0.0) {
   const double medium_start = obs.start();
   double* P = E1;
   double NeN2 = 0.0, NeO2 = 0.0;
@@ -87,6 +92,7 @@ inline double medium_response(double* E1, double* Ppl, double* Ohm, int N, doubl
   }
   Ppl[0] = 0.0;
   Ohm[0] = 0.0;
+  bool current_source_nonzero = false, ohm_nonzero = false;
   for (int it = 1; it < N; ++it) {
     const double E = E1[it];
     const double E_abs2 = E * E;
@@ -115,30 +121,37 @@ inline double medium_response(double* E1, double* Ppl, double* Ohm, int N, doubl
       Ohm[it] = 0.0;
     }
     Ppl[it] = Ne_crt * (E + DC);
+    if constexpr (SkipZero || Observer::count_sources) {
+      current_source_nonzero = current_source_nonzero || Ppl[it] != 0.0;
+      ohm_nonzero = ohm_nonzero || Ohm[it] != 0.0;
+    }
   }
 
   obs.finish(nl_diag::medium, medium_start);
   obs.scan(nl_diag::Ppl, Ppl, N);
   // Ppl(iit) is replaced by dJ_dt(iit) once it is no longer needed.
-  const double current_start = obs.start();
-  const double nu = c::omega_collide;
-  double J = 0.0;
+  const bool skip_current = SkipZero && !current_source_nonzero;
   bool has_current = false;
-  for (int it = 0; it < N - 1; ++it) {
-    const double dJ = Ppl[it] - nu * J;
-    double JBuff = J + dt * dJ;
-    JBuff = Ppl[it + 1] - nu * JBuff;
-    J = J + dt * (dJ + JBuff) / 2.0;
-    obs.sample_current(has_current, J);
-    Ppl[it] = dJ;
+  if (!skip_current) {
+    const double current_start = obs.start();
+    const double nu = c::omega_collide;
+    double J = 0.0;
+    for (int it = 0; it < N - 1; ++it) {
+      const double dJ = Ppl[it] - nu * J;
+      double JBuff = J + dt * dJ;
+      JBuff = Ppl[it + 1] - nu * JBuff;
+      J = J + dt * (dJ + JBuff) / 2.0;
+      obs.sample_current(has_current, J);
+      Ppl[it] = dJ;
+    }
+    Ppl[N - 1] = Ppl[N - 2];
+    obs.finish(nl_diag::current, current_start);
   }
-  Ppl[N - 1] = Ppl[N - 2];
-  obs.finish(nl_diag::current, current_start);
-  obs.row_activity(Ne_crt > 0, has_current);
-  return Ne_crt;
+  obs.row_activity(Ne_crt > 0, has_current, current_source_nonzero, ohm_nonzero, skip_current);
+  return {Ne_crt, current_source_nonzero, ohm_nonzero};
 }
 
-template<class Observer>
+template<bool SkipZero, class Observer>
 long long thz_row(const NonlinearInputs& in, NonlinearWorkspace& ws, const IonTables& tab, int ir, int tid,
                   Observer& obs) {
   const TimeFreq& tf = *in.tf;
@@ -157,7 +170,7 @@ long long thz_row(const NonlinearInputs& in, NonlinearWorkspace& ws, const IonTa
   const double* et = in.et + static_cast<std::size_t>(ir) * ntO;
   obs.scan(nl_diag::thz_r, thz, nqT);
   obs.scan(nl_diag::et, et, ntO);
-  obs.measure(nl_diag::ifft, [&] { obs.transform([&] { centered_backward(fft, thz, nqT); }); });
+  obs.transform(nl_diag::ifft, [&] { centered_backward(fft, thz, nqT); });
   double* E1 = fft.time();
   obs.scan(nl_diag::inverse, E1, N);
   obs.measure(nl_diag::merge, [&] {
@@ -166,43 +179,52 @@ long long thz_row(const NonlinearInputs& in, NonlinearWorkspace& ws, const IonTa
   obs.scan(nl_diag::merged, E1, N);
 
   long long nclamp = 0;
-  const double Ne_crt = medium_response(E1, Ppl, Ohm, N, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp, obs);
-  if (Ne_crt > in.ne_max[ir]) in.ne_max[ir] = Ne_crt;
+  const auto result = medium_response<SkipZero>(E1, Ppl, Ohm, N, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp, obs);
+  if (result.ne_final > in.ne_max[ir]) in.ne_max[ir] = result.ne_final;
   obs.scan(nl_diag::P, E1, N);
   obs.scan(nl_diag::dJ_dt, Ppl, N);
   obs.scan(nl_diag::Ohm, Ohm, N);
 
   cplx* bP = ws.binsP[tid].data();
   cplx* bL = ws.binsL[tid].data();
-  auto forward = [&] { obs.transform([&] { fft.forward(); }); };
-  obs.measure(nl_diag::fft_P, forward);  // P is already in fft.time()
+  auto forward = [&] { fft.forward(); };
+  obs.transform(nl_diag::fft_P, forward);  // P is already in fft.time()
   obs.scan(nl_diag::spec_P, fft.spec(), N / 2 + 1);
   obs.measure(nl_diag::gather_source, [&] { gather_bins(fft, tf, bP); });
-  obs.measure(nl_diag::copy, [&] {
-    std::memcpy(fft.time(), Ppl, sizeof(double) * static_cast<std::size_t>(N));
-  });
-  obs.measure(nl_diag::fft_J, forward);
-  obs.scan(nl_diag::spec_J, fft.spec(), N / 2 + 1);
-  obs.measure(nl_diag::gather_source, [&] { gather_bins(fft, tf, bL); });
-  obs.measure(nl_diag::copy, [&] {
-    std::memcpy(fft.time(), Ohm, sizeof(double) * static_cast<std::size_t>(N));
-  });
-  obs.measure(nl_diag::fft_Ohm, forward);
-  obs.scan(nl_diag::spec_Ohm, fft.spec(), N / 2 + 1);
+  const bool do_j = !SkipZero || result.current_source_nonzero;
+  const bool do_ohm = !SkipZero || result.ohm_nonzero;
+  if (do_j) {
+    obs.measure(nl_diag::memcpy_J, [&] {
+      std::memcpy(fft.time(), Ppl, sizeof(double) * static_cast<std::size_t>(N));
+    });
+    obs.transform(nl_diag::fft_J, forward);
+    obs.scan(nl_diag::spec_J, fft.spec(), N / 2 + 1);
+    obs.measure(nl_diag::gather_source, [&] { gather_bins(fft, tf, bL); });
+  }
+  if (do_ohm) {
+    obs.measure(nl_diag::memcpy_Ohm, [&] {
+      std::memcpy(fft.time(), Ohm, sizeof(double) * static_cast<std::size_t>(N));
+    });
+    obs.transform(nl_diag::fft_Ohm, forward);
+    obs.scan(nl_diag::spec_Ohm, fft.spec(), N / 2 + 1);
+  }
 
   // kbuf(nt_all/2) = 0; the THz window of kbuf goes to k_THz and is zeroed before sampling k.
   cplx* kT = in.k_thz + static_cast<std::size_t>(ir) * nqT;
   cplx* kO = in.k_opt + static_cast<std::size_t>(ir) * nqO;
   obs.measure(nl_diag::gather_source, [&] {
+    auto source = [&](int q, int b) {
+      return kbuf_value(ph, in.dz, omega_all(tf, q), bP[b],
+                        do_ohm ? centered_bin(fft, q) : cplx{}, do_j ? bL[b] : cplx{});
+    };
     kT[0] = cplx(0.0, 0.0);
-    for (int q = 1; q < nqT; ++q)
-      kT[q] = kbuf_value(ph, in.dz, omega_all(tf, q), bP[q], centered_bin(fft, q), bL[q]);
+    for (int q = 1; q < nqT; ++q) kT[q] = source(q, q);
     for (int p = 0; p < nqO; ++p) {
       const int q = tf.ratio * p;
       if (q < nqT) {
         kO[p] = cplx(0.0, 0.0);
       } else {
-        kO[p] = kbuf_value(ph, in.dz, omega_all(tf, q), bP[nqT + p], centered_bin(fft, q), bL[nqT + p]);
+        kO[p] = source(q, nqT + p);
       }
     }
   });
@@ -217,6 +239,7 @@ long long nonlinear_response(const NonlinearInputs& in, NonlinearWorkspace& ws) 
   const int mode = fp::ftz_mode("UPPE_NL_FTZ");
   const bool profile = fp::env_mode("UPPE_NL_PROFILE") == 1;
   const bool diagnose = fp::env_mode("UPPE_NL_DENORMAL_DIAG") == 1;
+  const bool skip_zero = fp::env_mode("UPPE_NL_SKIP_ZERO_PLASMA") == 1;
   const bool observe = profile || diagnose;
   const double start = observe ? omp_get_wtime() : 0.;
   const IonTables tab = ion_tables(*in.ph);
@@ -251,7 +274,12 @@ long long nonlinear_response(const NonlinearInputs& in, NonlinearWorkspace& ws) 
         long long local_clamped = 0;
 #pragma omp for schedule(dynamic, 1)
         for (int ir = 0; ir < in.nr; ++ir) {
-          local_clamped += observe ? thz_row(in, ws, tab, ir, tid, probes[tid]) : thz_row(in, ws, tab, ir, tid, quiet);
+          if (skip_zero)
+            local_clamped += observe ? thz_row<true>(in, ws, tab, ir, tid, probes[tid])
+                                     : thz_row<true>(in, ws, tab, ir, tid, quiet);
+          else
+            local_clamped += observe ? thz_row<false>(in, ws, tab, ir, tid, probes[tid])
+                                     : thz_row<false>(in, ws, tab, ir, tid, quiet);
         }
         clamped[tid] = local_clamped;
       }
@@ -261,8 +289,12 @@ long long nonlinear_response(const NonlinearInputs& in, NonlinearWorkspace& ws) 
 
   if (unsupported.load()) throw std::runtime_error("UPPE_NL_FTZ=1 requires masked underflow on every THz NL thread");
   const double wall = observe ? omp_get_wtime() - start : 0.;
-  if (log_state) { nl_diag::report_state(mode, states, team); ws.mxcsr_reported = true; }
-  if (observe) nl_diag::report(probes, team, in.rk_stage, in.nr, wall);
+  if (log_state) {
+    nl_diag::report_state(mode, states, team);
+    std::cout << " NL skip_zero_plasma=" << (skip_zero ? 1 : 0) << '\n';
+    ws.mxcsr_reported = true;
+  }
+  if (observe) nl_diag::report(probes, team, in.rk_stage, in.nr, wall, skip_zero);
   long long total = 0;
   for (long long v : clamped) total += v;
   return total;
@@ -291,10 +323,10 @@ long long nonlinear_response_opt(const NonlinearInputs& in, NonlinearOptWorkspac
 
     long long nclamp = 0;
     nl_diag::Quiet quiet;
-    const double Ne_crt = medium_response(E1, Ppl, Ohm, ntO, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp, quiet,
-                                           in.front ? (*in.front)[tid].data() : nullptr,
-                                           in.front ? in.radial_weight[ir] : 0.0);
-    if (Ne_crt > in.ne_max[ir]) in.ne_max[ir] = Ne_crt;
+    const auto result = medium_response<false>(E1, Ppl, Ohm, ntO, tf.dt, in.dc, ph.I0, ph.ROhm, tab, nclamp, quiet,
+                                               in.front ? (*in.front)[tid].data() : nullptr,
+                                               in.front ? in.radial_weight[ir] : 0.0);
+    if (result.ne_final > in.ne_max[ir]) in.ne_max[ir] = result.ne_final;
 
     cplx* bP = ws.binsP[tid].data();
     cplx* bL = ws.binsL[tid].data();

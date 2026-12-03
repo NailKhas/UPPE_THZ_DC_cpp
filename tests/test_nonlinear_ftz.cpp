@@ -1,9 +1,11 @@
 #include <array>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "check.hpp"
 #include "ftz.hpp"  // UPPE_HAS_MXCSR; read the hardware independently of the production guard
@@ -35,14 +37,14 @@ struct Output {
 };
 
 struct Problem {
-  TimeFreq tf = make_time_freq(4096);
+  TimeFreq tf;
   Physics ph = make_physics();
   std::vector<cplx> thz = std::vector<cplx>(rows * tf.nqT);
   std::vector<double> et = std::vector<double>(rows * tf.ntO);
   NonlinearWorkspace ws{tf, workers};
   NonlinearInputs in;
 
-  Problem() {
+  explicit Problem(int n = 4096) : tf(make_time_freq(n)) {
     ph.P_N2.assign(c::ion_table_size, 1e-4);
     ph.P_O2.assign(c::ion_table_size, 3e-4);
     in.tf = &tf; in.ph = &ph; in.et = et.data(); in.thz_r = thz.data();
@@ -83,6 +85,222 @@ void expect_rejected(Problem& p, const char* reason) {
   CHECK(rejected);
   check_untouched(out);
 }
+
+struct Capture {
+  std::ostringstream text;
+  std::streambuf* prev = std::cout.rdbuf(text.rdbuf());
+  ~Capture() { std::cout.rdbuf(prev); }
+};
+
+// Section 2.5: test through the public row driver (including the real FFT workspace).
+namespace skip_plasma {
+enum Field { zero, weak, hot, clamped, outside, cancelled, almost_cancelled };
+enum Channels { all, j_only, no_kerr, tiny_ohm };
+struct Stage {
+  const char* name;
+  int rk;
+  double dc;
+  Channels channels;
+  std::array<Field, rows> field;
+};
+
+const Stage stages[] = {
+  {"zero", 1, 0., all, {}},
+  {"DC alone", 1, -4., all, {}},
+  {"Kerr with DC", 1, 0.25, all, {weak, weak, weak, weak, weak, weak}},
+  {"mixed RK1", 1, 0.25, all, {hot, zero, clamped, weak, weak, zero}},
+  {"flipped RK2", 2, 0.25, all, {weak, hot, zero, clamped, hot, hot}},
+  {"THz outside optical window", 1, 0., all, {outside, zero, outside, zero, outside, zero}},
+  {"J only", 1, -4., j_only, {hot, zero, almost_cancelled, zero, clamped, zero}},
+  {"Ohm only", 1, -4., no_kerr, {cancelled, zero, cancelled, zero, cancelled, zero}},
+  {"FTZ-sensitive Ohm", 1, 0., tiny_ohm, {hot, zero, hot, zero, hot, zero}},
+};
+
+void prepare(Problem& p, const Stage& s) {
+  const auto nominal = make_physics();
+  p.ph.RKer = s.channels == all ? nominal.RKer : 0.;
+  p.ph.RDru = s.channels == tiny_ohm ? 0. : nominal.RDru;
+  p.ph.ROhm = s.channels == j_only ? 0. : s.channels == tiny_ohm ? 0x1p-1023 : nominal.ROhm;
+  // DAZ treats this subnormal ROhm as zero. With gradual underflow the large
+  // single-sample ionization increment makes the FFT input NORMAL. This probes
+  // the source decision without relying on backend FFT support for subnormals.
+  const int hot_bin = static_cast<int>(std::floor(p.ph.I0 * 9. * 1e-11));
+  p.ph.P_N2.at(hot_bin) = s.channels == tiny_ohm ? 8. : 1e-4;
+  p.in.dz = s.channels == tiny_ohm ? 1e200 : 0.013;
+  p.in.dc = s.dc;
+  p.in.rk_stage = s.rk;
+  std::fill(p.et.begin(), p.et.end(), 0.);
+  std::fill(p.thz.begin(), p.thz.end(), cplx{});
+  for (int r = 0; r < rows; ++r) {
+    auto* thz = p.thz.data() + r * p.tf.nqT;
+    const auto f = s.field[r];
+    if (f == outside) {
+      // Imaginary q=1 -> sine with nodes at the box centre and boundary, peaks at +/-N/4.
+      // No optical input. Verify the entire short window is actually below threshold.
+      thz[1] = cplx(0., 1.5 * p.tf.nt_all);
+      auto& fft = *p.ws.fft[0];
+      centered_backward(fft, thz, p.tf.nqT);
+      const int start = (p.tf.nt_all - p.tf.ntO) / 2;
+      for (int t = start; t < start + p.tf.ntO; ++t) CHECK(p.ph.I0 * sq(fft.time()[t]) < 1e11);
+      CHECK(p.ph.I0 * sq(fft.time()[p.tf.nt_all / 4]) > 1e11);
+    } else if (f == cancelled || f == almost_cancelled) {
+      // Only q=0: E is constant on the FULL grid, including after the optical window.
+      // E+DC is exactly zero, or one ulp above zero (no threshold on the current source).
+      thz[0] = p.tf.nt_all * (f == cancelled ? 4. : std::nextafter(4., 5.));
+    } else {
+      p.et[r * p.tf.ntO + p.tf.ntO / 2] =
+          f == weak ? 0.125 : f == hot ? 3. : f == clamped ? 400. : 0.;
+    }
+  }
+}
+
+void expect_fields(const std::string& log, const std::string& prefix,
+                   std::initializer_list<std::pair<const char*, long long>> fields) {
+  const auto start = log.find(prefix);
+  if (start == std::string::npos) throw std::runtime_error("missing report: " + prefix);
+  const auto line = log.substr(start, log.find('\n', start) - start) + " ";
+  for (auto [key, count] : fields) {
+    const std::string expected = " " + std::string(key) + "=" + std::to_string(count) + " ";
+    if (line.find(expected) == std::string::npos)
+      throw std::runtime_error("expected" + expected + "in: " + line);
+  }
+}
+
+void check_log(const Problem& p, const Stage& s, const std::string& log, int threads, bool skip, bool ftz) {
+  int ionized = 0, j = 0, ohm = 0;
+  for (Field f : s.field) {
+    const bool ion = f != zero && f != weak;
+    ionized += ion;
+    j += ion && f != cancelled;
+    ohm += ion && s.channels != j_only && !(s.channels == tiny_ohm && ftz);
+  }
+  const int j_fft = skip ? j : rows, ohm_fft = skip ? ohm : rows;
+  const int total = 2 * rows + j_fft + ohm_fft;
+  expect_fields(log, "NL diagnostics:", {
+    {"rk", s.rk}, {"R_nl", rows}, {"ionized_rows", ionized}, {"photocurrent_rows", j},
+    {"threads", threads}, {"skip_zero_plasma", skip}, {"current_source_rows", j}, {"ohm_rows", ohm},
+    {"fft_ifft_calls", rows}, {"fft_P_calls", rows}, {"fft_J_calls", j_fft},
+    {"fft_Ohm_calls", ohm_fft}, {"fft_calls", total}, {"skipped_current_rows", rows - j_fft},
+    {"skipped_fft_J", rows - j_fft}, {"skipped_fft_Ohm", rows - ohm_fft}
+  });
+  expect_fields(log, "NL FFT MXCSR:", {{"calls", total}, {"control_mismatch_before", 0}, {"control_mismatch_after", 0}});
+  const int width = p.tf.nt_all + 2;  // 2 real components per stored R2C bin, including Nyquist
+  expect_fields(log, "NL bits FFT_P:", {{"components", width * rows}, {"nan", 0}, {"inf", 0}});
+  expect_fields(log, "NL bits FFT_J:", {{"components", width * j_fft}, {"nan", 0}, {"inf", 0}});
+  expect_fields(log, "NL bits FFT_Ohm:", {{"components", width * ohm_fft}, {"nan", 0}, {"inf", 0}});
+  for (const char* phase : {"current", "memcpy", "memcpy_J", "memcpy_Ohm", "fft_J", "fft_Ohm"})
+    CHECK(log.find(std::string("NL profile ") + phase + ": thread_s=") != std::string::npos);
+}
+
+void check_band(const std::vector<cplx>& values, const std::vector<cplx>* baseline, int r,
+                int bins, int masked, bool expect_zero) {
+  for (int b = 0; b < bins; ++b) {
+    const int i = r * bins + b;
+    const cplx v = values[i];
+    CHECK(v != sentinel && std::isfinite(v.real()) && std::isfinite(v.imag()));
+    if (b < masked || expect_zero) CHECK(v == cplx{});
+  }
+  const auto first = values.begin() + r * bins;
+  CHECK(std::any_of(first + masked, first + bins, [](cplx v) { return v != cplx{}; }) == !expect_zero);
+  // Relative to this row and band; a tiny J-only row cannot hide behind a large Kerr response.
+  if (baseline) CHECK(test::rel_err(values.data() + r * bins, baseline->data() + r * bins, bins)
+                      <= 32. * std::numeric_limits<double>::epsilon());
+}
+
+using Results = std::vector<Output>;
+
+Results sequence(Problem& p, int threads, bool ftz, bool skip, bool probe, const Results* baseline = nullptr) {
+  omp_set_num_threads(threads);
+  env("UPPE_NL_SKIP_ZERO_PLASMA", skip ? "1" : "0");
+  env("UPPE_NL_PROFILE", probe ? "1" : "0");
+  env("UPPE_NL_DENORMAL_DIAG", probe ? "1" : "0");
+  for (auto& bins : p.ws.binsL) std::fill(bins.begin(), bins.end(), sentinel);
+  Results results;
+  for (const auto& s : stages) {
+    prepare(p, s);
+    Output out(p.tf);
+    // Keep density history across the two complementary RK stages, including an old
+    // maximum above any new density. Re-poison both output bands on EVERY call.
+    if (s.rk == 2) out.ne = results.back().ne;
+    else out.ne.back() = 2.;
+    const auto prior = out.ne;
+    // A Quiet implementation silently falling back to baseline would produce
+    // identical public outputs. Check the skipped J gather on the all-weak stage.
+    const bool weak_stage = std::all_of(s.field.begin(), s.field.end(), [](Field f) { return f == weak; });
+    if (!probe && weak_stage) for (auto& bins : p.ws.binsL) bins[1] = sentinel;
+    Capture capture;
+    p.thz_call(out);
+    const auto log = capture.text.str();
+    const int old_failures = test::failures();
+    if (probe) check_log(p, s, log, threads, skip, ftz);
+    else for (const char* prefix : {"NL diagnostics:", "NL bits ", "NL profile ", "NL FFT MXCSR:"})
+      CHECK(log.find(prefix) == std::string::npos);
+    if (!probe && weak_stage) {
+      const auto changed = std::any_of(p.ws.binsL.begin(), p.ws.binsL.end(),
+                                       [](const auto& bins) { return bins[1] != sentinel; });
+      CHECK(changed == !skip);
+    }
+    const auto* ref = baseline ? &(*baseline)[results.size()] : nullptr;
+    CHECK(out.clamps == std::count(s.field.begin(), s.field.end(), clamped));
+    if (ref) CHECK(out.clamps == ref->clamps);
+    for (int r = 0; r < rows; ++r) {
+      const Field f = s.field[r];
+      CHECK(std::isfinite(out.ne[r]) && out.ne[r] >= prior[r]);
+      if (f == zero || f == weak || prior[r] > 1.) CHECK(out.ne[r] == prior[r]);
+      else CHECK(out.ne[r] > 0.);
+      if (ref) CHECK_CLOSE(out.ne[r], ref->ne[r], 8. * std::numeric_limits<double>::epsilon() * ref->ne[r]);
+      const int opt_mask = (p.tf.nqT + p.tf.ratio - 1) / p.tf.ratio;
+      if (f == weak) CHECK(out.o[r * p.tf.nqO + opt_mask] != cplx{});
+      const bool expect_zero = f == zero || (s.channels == tiny_ohm && ftz);
+      check_band(out.o, ref ? &ref->o : nullptr, r, p.tf.nqO, opt_mask, expect_zero);
+      check_band(out.t, ref ? &ref->t : nullptr, r, p.tf.nqT, 1, expect_zero);
+    }
+    if (test::failures() != old_failures)
+      std::fprintf(stderr, "stage=%s threads=%d skip=%d probe=%d\n", s.name, threads, skip, probe);
+    results.push_back(std::move(out));
+  }
+  return results;
+}
+
+void run(int threads, const char* ftz) {
+  env("UPPE_NL_FTZ", ftz);
+  Problem p(16384);  // two masked optical bins (including a non-DC bin) and an unmasked edge
+  const bool flush = ftz[0] == '1';
+  const auto serial = sequence(p, 1, flush, false, true);
+  const auto baseline = threads == 1 ? serial : sequence(p, threads, flush, false, true, &serial);
+  sequence(p, threads, flush, true, true, &baseline);
+  sequence(p, threads, flush, false, false, &baseline);
+  sequence(p, threads, flush, true, false, &baseline);
+}
+
+void environment() {
+  env("UPPE_NL_FTZ", nullptr);
+  Problem p;
+  Output out(p.tf);
+  env("UPPE_NL_PROFILE", "1");
+  Capture log;
+  p.thz_call(out);  // unset switch: all four transforms, even for zero rows
+  expect_fields(log.text.str(), "NL diagnostics:", {{"skip_zero_plasma", 0}, {"fft_calls", 4 * rows}});
+  for (const char* bad : {"2", "01", " 1", "true"}) {
+    env("UPPE_NL_SKIP_ZERO_PLASMA", bad);
+    expect_rejected(p, "UPPE_NL_SKIP_ZERO_PLASMA");
+  }
+  // An unordered source is not zero. Row 0 has NaN in E and hence in F even
+  // with Ne=0; row 1 has one ionizing sample and an infinite ohmic source.
+  env("UPPE_NL_SKIP_ZERO_PLASMA", "1");
+  env("UPPE_NL_DENORMAL_DIAG", "1");
+  p.et[0] = std::numeric_limits<double>::quiet_NaN();
+  p.et[p.tf.ntO] = 3.;
+  p.ph.ROhm = std::numeric_limits<double>::infinity();
+  log.text.str("");
+  p.thz_call(out);
+  expect_fields(log.text.str(), "NL diagnostics:", {
+    {"current_source_rows", 2}, {"ohm_rows", 1}, {"fft_J_calls", 2}, {"fft_Ohm_calls", 1}
+  });
+  expect_fields(log.text.str(), "NL bits Ppl_source:", {{"nan", 1}});
+  expect_fields(log.text.str(), "NL bits Ohm:", {{"inf", 1}});
+}
+}  // namespace skip_plasma
 
 #if UPPE_HAS_MXCSR
 using Csr = std::array<unsigned, workers>;
@@ -132,12 +350,6 @@ void check_impulse(const std::vector<cplx>& k, int bins, bool flushed) {
     CHECK(flushed ? mag == 0 : (mag != 0 && mag < (1ULL << 52)));
   }
 }
-
-struct Capture {
-  std::ostringstream text;
-  std::streambuf* prev = std::cout.rdbuf(text.rdbuf());
-  ~Capture() { std::cout.rdbuf(prev); }
-};
 
 void mode_case(const std::string& mode) {
   const bool inherited = mode == "inherited", on = mode == "on";
@@ -209,6 +421,7 @@ void optical_case() {
   p.impulse();
   NonlinearOptWorkspace opt(p.tf, workers);
   Team team;
+  env("UPPE_NL_SKIP_ZERO_PLASMA", "invalid");  // optical stage never consumes this switch
   for (const char* nl : {"0", "1", "invalid"}) {
     env("UPPE_NL_FTZ", nl);
     for (unsigned bits : {0u, mode_bits}) {
@@ -340,14 +553,22 @@ void diagnostics_case() {
 }  // namespace
 
 int main(int argc, char** argv) try {
-  if (argc != 2) return 2;
+  if (argc < 2) return 2;
   omp_set_dynamic(0);
   omp_set_num_threads(workers);
   test::init();
   env("UPPE_NL_PROFILE", nullptr);
   env("UPPE_NL_DENORMAL_DIAG", nullptr);
+  env("UPPE_NL_SKIP_ZERO_PLASMA", nullptr);
   const std::string scenario = argv[1];
-  if (scenario == "invalid") {
+  if (scenario == "skip_plasma") {
+    if (argc != 4 || (std::string(argv[2]) != "1" && std::string(argv[2]) != "2") ||
+        (std::string(argv[3]) != "0" && std::string(argv[3]) != "1")) return 2;
+    if (!UPPE_HAS_MXCSR) return 77;
+    skip_plasma::run(std::stoi(argv[2]), argv[3]);
+  } else if (argc != 2) return 2;
+  else if (scenario == "skip_env") skip_plasma::environment();
+  else if (scenario == "invalid") {
     Problem p;
     for (const char* invalid : {"2", "01", " 1", "true"}) {
       env("UPPE_NL_FTZ", invalid);

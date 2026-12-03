@@ -42,6 +42,16 @@ foreach(scenario IN ITEMS inherited off on invalid unmasked optical hankel physi
   set_tests_properties(nl_ftz_${scenario} PROPERTIES PROCESSORS 2 TIMEOUT 120 SKIP_RETURN_CODE 77
     ENVIRONMENT "OMP_DYNAMIC=FALSE;OMP_THREAD_LIMIT=2;KMP_INHERIT_FP_CONTROL=0")
 endforeach()
+add_test(NAME nl_skip_zero_plasma_env COMMAND test_nonlinear_ftz skip_env)
+set_tests_properties(nl_skip_zero_plasma_env PROPERTIES PROCESSORS 2 TIMEOUT 120)
+foreach(threads IN ITEMS 1 2)
+  foreach(ftz IN ITEMS 0 1)
+    set(name nl_skip_zero_plasma_t${threads}_ftz${ftz})
+    add_test(NAME ${name} COMMAND test_nonlinear_ftz skip_plasma ${threads} ${ftz})
+    set_tests_properties(${name} PROPERTIES PROCESSORS ${threads} TIMEOUT 120 SKIP_RETURN_CODE 77
+      ENVIRONMENT "OMP_DYNAMIC=FALSE;OMP_THREAD_LIMIT=${threads};KMP_INHERIT_FP_CONTROL=0")
+  endforeach()
+endforeach()
 add_test(NAME dc_profile COMMAND test_dc_profile)
 add_test(NAME first_step COMMAND test_first_step)
 add_test(NAME kw_output COMMAND test_kw_output)
