@@ -42,6 +42,7 @@ void usage() {
       "  --max-steps <n>       stop after n z steps in total\n"
       "  --z0 <cm>             nonlinear start, from 0 to below focus (default 24.18)\n"
       "  --max-dz <cm>         cap adaptive z-step (default 0.1)\n"
+      "  --ne-dz-max <cm^-2>   cap each step using the previous Ne_max: Ne_max*dz <= this value\n"
       "  --adaptive-radial     adapt the optical radius and point count before the THz stage\n"
       "  --radial-min-mm <mm>  minimum adaptive optical radius (default 4.5)\n"
       "  --radial-max-mm <mm>  maximum adaptive optical radius (default 9)\n"
@@ -108,6 +109,10 @@ int main(int argc, char** argv) {
         uppe::c::Rmax = 0.9 / uppe::c::a0;
       } else if (opt == "--max-dz") {
         cfg.max_dz_cm = std::stod(value());
+      } else if (opt == "--ne-dz-max") {
+        const double x = std::stod(value());
+        if (!(x > 0.0 && std::isfinite(x))) throw std::runtime_error("--ne-dz-max must be finite and positive");
+        cfg.ne_dz_max_cm2 = x;
       } else if (opt == "--adaptive-radial") {
         cfg.radial.enabled = true;
       } else if (opt == "--radial-min-mm") {

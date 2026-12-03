@@ -81,6 +81,7 @@ RunConfig smoke_config(const fs::path& data, const fs::path& out) {
   cfg.thz_start_cm = thz_start();
   cfg.z_max_cm = thz_start() + 0.7;
   cfg.max_steps = 100000;
+  cfg.ne_dz_max_cm2 = 10.0;
   cfg.data_dir = data;
   cfg.out_dir = out;
   remove_dir(cfg.out_dir);
@@ -167,6 +168,12 @@ int main(int argc, char** argv) {
   CHECK(nemax.size() == imax.size());
   CHECK(all_finite(nemax));
   for (const auto& r : nemax) CHECK(r.size() == 2 && r[1] >= 0.0 && r[1] <= 1.0);
+  // The step from row k to row k+1 uses Ne_max from the previously completed row k-1.
+  for (std::size_t k = 1; k + 1 < imax.size(); ++k) {
+    const double dz_cm = imax[k + 1][0] - imax[k][0];
+    const double ne_dz = nemax[k - 1][1] * c::N0 * dz_cm;
+    CHECK(ne_dz <= *cfg.ne_dz_max_cm2 * (1.0 + 1e-9));
+  }
 
   const auto den = read_table(res / "Den.dat");
   CHECK(den.size() == nemax.size());

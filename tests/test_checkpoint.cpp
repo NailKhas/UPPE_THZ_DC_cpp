@@ -34,6 +34,14 @@ struct LegacyHeader {
   std::uint64_t kw_hash;
 };
 
+struct LegacyHeaderV9 {
+  LegacyHeader base;
+  std::int32_t nR_reference, nR_active, radial_generation, radial_stable_count;
+  std::int32_t radial_field_lost;
+  std::int32_t reserved[3];
+  double radial_last_remesh_z_cm, radial_previous_z_cm, radial_previous_field_radius_mm;
+};
+
 std::uint64_t legacy_hash(const void* p, std::size_t n, std::uint64_t h = 0xcbf29ce484222325ULL) {
   constexpr std::uint64_t prime = 0x100000001b3ULL;
   const unsigned char* b = static_cast<const unsigned char*>(p);
@@ -84,6 +92,7 @@ RunConfig base_config(const fs::path& data, const fs::path& out) {
   // The 71.0 cm file is written after the first resume, the 71.1 cm file after the second one.
   cfg.kw_z_cm = {thz_start(), thz_start() + 0.1};
   cfg.kw_format = KwFormat::Binary;
+  cfg.ne_dz_max_cm2 = 100.0;
   fs::remove_all(out);
   fs::create_directories(out);
   return cfg;
@@ -239,9 +248,13 @@ int main(int argc, char** argv) {
     RunConfig early = descending;
     early.kw_z_cm = {thz_start() - 1.0};
     CHECK(run_throws(early));
+    RunConfig stepCap = base_config(data, root / "other_cap");
+    stepCap.resume_path = ckA;
+    stepCap.ne_dz_max_cm2 = 200.0;
+    CHECK(run_throws(stepCap));
   }
 
-  // Version 9 stores an active optical grid smaller than the immutable reference grid and lets the
+  // Version 10 stores an active optical grid smaller than the immutable reference grid and lets the
   // caller inspect it before allocating the spectral field.
   {
     const fs::path dynamic = root / "dynamic.ckpt";
@@ -251,6 +264,8 @@ int main(int argc, char** argv) {
     state.z = c::zsic / c::Ldifr;
     state.z_flag = state.z;
     state.Imax = 1.0;
+    state.ne_peak = 2e-6;
+    state.ne_dz_max = 100.0;
     state.radial.reference_n = sizes.nR_opt;
     state.radial.active_n = 12;
     state.radial.generation = 2;
@@ -260,12 +275,57 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < field.size(); ++i) field[i] = cplx(static_cast<double>(i), -0.5);
     write_checkpoint(dynamic, sizes, state, field, empty);
     const CheckpointInfo info = inspect_checkpoint(dynamic);
-    CHECK(info.version == 9);
+    CHECK(info.version == 10);
     CHECK(info.active_nR_opt == state.radial.active_n);
     CHECK(info.state.radial.generation == 2);
+    CHECK(info.state.ne_peak == state.ne_peak);
+    CHECK(info.state.ne_dz_max == state.ne_dz_max);
     AlignedArray<cplx> loaded(field.size());
     const LoopState restored = read_checkpoint(dynamic, sizes, loaded, empty);
     CHECK(restored.radial.active_n == state.radial.active_n);
+    CHECK(test::rel_err(loaded.data(), field.data(), field.size()) == 0.0);
+  }
+
+  // A version-9 adaptive-grid checkpoint is imported with no plasma-step state.
+  {
+    const fs::path legacy = root / "legacy-v9.ckpt";
+    const TimeFreq tf = make_time_freq(sizes.nt_all);
+    const int active = 12;
+    AlignedArray<cplx> field(static_cast<std::size_t>(active - 1) * tf.nqO), loaded(field.size()), empty;
+    for (std::size_t i = 0; i < field.size(); ++i) field[i] = cplx(0.5 * i, -1.0);
+    LegacyHeaderV9 h{};
+    std::memcpy(h.base.magic, "UPPECKPT", 8);
+    h.base.version = 9;
+    h.base.nt_all = sizes.nt_all;
+    h.base.nR_first = sizes.nR_first;
+    h.base.nR_opt = sizes.nR_opt;
+    h.base.nR_THz = sizes.nR_THz;
+    h.base.dc_profile = c::dc_profile;
+    h.base.stage = 0;
+    h.base.z = c::zsic / c::Ldifr;
+    h.base.z_flag = h.base.z;
+    h.base.Imax = 1.0;
+    h.base.nO = field.size();
+    h.base.focus = c::focus;
+    h.base.zsic = c::zsic;
+    h.base.energy = c::WW0;
+    h.base.radius_cm = c::Rmax*c::a0;
+    h.base.thz_start = -1;
+    h.nR_reference = sizes.nR_opt;
+    h.nR_active = active;
+    std::uint64_t sum = legacy_hash(&h, sizeof h);
+    sum = legacy_hash(field.data(), field.size()*sizeof(cplx), sum);
+    std::ofstream out(legacy, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&h), sizeof h);
+    out.write(reinterpret_cast<const char*>(field.data()), static_cast<std::streamsize>(field.size()*sizeof(cplx)));
+    out.write(reinterpret_cast<const char*>(&sum), sizeof sum);
+    out.close();
+    const CheckpointInfo info = inspect_checkpoint(legacy);
+    CHECK(info.version == 9);
+    CHECK(info.active_nR_opt == active);
+    CHECK(info.state.ne_peak == 0.0 && info.state.ne_dz_max == 0.0);
+    const LoopState restored = read_checkpoint(legacy, sizes, loaded, empty);
+    CHECK(restored.radial.reference_n == sizes.nR_opt && restored.radial.active_n == active);
     CHECK(test::rel_err(loaded.data(), field.data(), field.size()) == 0.0);
   }
 

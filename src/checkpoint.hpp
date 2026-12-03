@@ -17,6 +17,8 @@ struct LoopState {
   double z = 0.0;
   double z_flag = 0.0;
   double Imax = 0.0;
+  double ne_peak = 0.0;       // max(Ne/N0) from the previous completed first RK stage
+  double ne_dz_max = 0.0;     // RunConfig::ne_dz_max_cm2, or 0 when disabled
   int stage = 0;  // 0 = optical stage (z < c::opt_stage_end), 1 = THz stage
   double thz_start = -1;
   double dc_z_ref = 0;
@@ -35,7 +37,8 @@ struct CheckpointInfo {
 };
 
 // Reads and validates the small header before the field arrays are allocated. Version 8 checkpoints are
-// imported as a fixed reference optical grid; newly written checkpoints use version 9.
+// imported as a fixed reference optical grid; versions 8/9 have no Ne*dz state; newly written checkpoints
+// use version 10.
 CheckpointInfo inspect_checkpoint(const std::filesystem::path& file);
 
 // Binary dump of the loop state and both fields. The file is written as <file>.tmp and then

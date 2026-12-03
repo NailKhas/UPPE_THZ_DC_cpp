@@ -16,6 +16,9 @@ struct RunConfig {
   std::optional<double> thz_start_cm;  // absent = optical survey
   std::filesystem::path seed_path;     // optical checkpoint at the start of the THz interval
   double max_dz_cm = 0.1;
+  // Optional stability cap based on the peak electron density from the previous completed step:
+  // Ne_max [cm^-3] * dz [cm] <= ne_dz_max_cm2.
+  std::optional<double> ne_dz_max_cm2;
   RadialAdaptationConfig radial;
   std::filesystem::path radial_plan_path;  // optical-survey/res/radial.dat; fixes the compact THz-stage optical grid
   std::optional<double> z_max_cm;  // stop once z*Ldifr >= z_max_cm; empty = run until killed (as Fortran)

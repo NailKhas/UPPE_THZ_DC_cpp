@@ -217,6 +217,8 @@ RunStatus run_simulation(const RunConfig& cfg) {
   if (!(cfg.z_max_cm && std::isfinite(*cfg.z_max_cm) && *cfg.z_max_cm > c::zsic))
     throw std::invalid_argument("specify a finite --z-max beyond the nonlinear start");
   if (!(cfg.max_dz_cm > 0 && std::isfinite(cfg.max_dz_cm))) throw std::invalid_argument("invalid --max-dz");
+  if (cfg.ne_dz_max_cm2 && !(*cfg.ne_dz_max_cm2 > 0.0 && std::isfinite(*cfg.ne_dz_max_cm2)))
+    throw std::invalid_argument("invalid --ne-dz-max");
   if (thz && !(*cfg.thz_start_cm >= c::zsic && *cfg.thz_start_cm < *cfg.z_max_cm))
     throw std::invalid_argument("THz start must be in [z0,z-max)");
   if (!cfg.seed_path.empty() && (!thz || !cfg.resume_path.empty()))
@@ -226,6 +228,9 @@ RunStatus run_simulation(const RunConfig& cfg) {
   const fs::path& out = cfg.out_dir;
   create_output_dirs(out);
   std::printf(" Nonlinear response rows: nl_eps = %g, nl_pad = %d\n", cfg.nl_eps, cfg.nl_pad);
+  if (cfg.ne_dz_max_cm2)
+    std::printf(" Plasma step cap: Ne_max*dz <= %.15g cm^-2 (using the previous completed step)\n",
+                *cfg.ne_dz_max_cm2);
   // A resumed run continues the scalar files and does not rewrite what the first run already wrote.
   const bool resume = !cfg.resume_path.empty();
   const bool seed = !cfg.seed_path.empty();
@@ -292,6 +297,7 @@ RunStatus run_simulation(const RunConfig& cfg) {
   double z = 0.0;
   double z_flag = 0.0;
   double Imax = 0.0;
+  double ne_peak = 0.0;  // max(Ne/N0) from the previous completed first RK stage
   long long iz = 0;
   long long clamped_total = 0;
   std::size_t kw_next = 0;  // index of the next kw_THz target in cfg.kw_z_cm
@@ -309,6 +315,9 @@ RunStatus run_simulation(const RunConfig& cfg) {
       throw std::runtime_error("checkpoint THz start differs");
     if (resume && st.dc_z_ref != c::dc_sz_z0)
       throw std::runtime_error("checkpoint DC sine phase (--dc-z-ref) differs");
+    if (resume && checkpoint_info.version >= 10 &&
+        st.ne_dz_max != cfg.ne_dz_max_cm2.value_or(0.0))
+      throw std::runtime_error("checkpoint plasma step cap (--ne-dz-max) differs");
     prev_z_cm = st.prev_z_cm;
     prev_de = st.prev_de;
     qe = st.qe;
@@ -321,6 +330,7 @@ RunStatus run_simulation(const RunConfig& cfg) {
     // Keep the survey's next-snapshot plane so a seeded THz run has the same cadence as a continuous run.
     z_flag = st.z_flag;
     Imax = st.Imax;
+    ne_peak = st.ne_peak;
     if (!seed && st.stage != (z < z_opt_end ? 0 : 1))
       throw std::runtime_error("checkpoint " + path_string(cfg.resume_path) + ": stage " + std::to_string(st.stage) +
                                " does not match z = " + std::to_string(z * c::Ldifr) + " cm");
@@ -646,6 +656,7 @@ RunStatus run_simulation(const RunConfig& cfg) {
   auto plasma_diagnostics = [&](std::unique_ptr<Snapshot>& snap, int z_pos, double dc_kV) {
     double Nemax = 0.0;
     for (int i = 0; i < nrO; ++i) Nemax = std::max(Nemax, neMax[i]);
+    ne_peak = Nemax;
     std::printf(" %14.7g Ne_max = %.15g\n", static_cast<double>(static_cast<float>(z * c::Ldifr)), Nemax);
     fNemax.d(z * c::Ldifr).d(Nemax).nl();
     fNemax.flush();
@@ -729,6 +740,13 @@ RunStatus run_simulation(const RunConfig& cfg) {
 
   bool stopped = false;
 
+  auto next_dz = [&]() {
+    double step_cm = std::min(static_cast<double>(0.02f)*c::focus/Imax, cfg.max_dz_cm);
+    if (cfg.ne_dz_max_cm2 && ne_peak > 0.0)
+      step_cm = std::min(step_cm, *cfg.ne_dz_max_cm2/(ne_peak*c::N0));
+    return step_cm/c::Ldifr;
+  };
+
   auto output_size = [](const fs::path& path) {
     std::error_code ec;
     const std::uintmax_t size = fs::file_size(path, ec);
@@ -754,7 +772,7 @@ RunStatus run_simulation(const RunConfig& cfg) {
   while (!stopped && z < z_opt_end) {
     const double wall0 = omp_get_wtime();
     pt = PhaseTimes{};
-    dz = std::min({static_cast<double>(0.02f)*c::focus/Imax, cfg.max_dz_cm}) / c::Ldifr;
+    dz = next_dz();
     const double stop_z = z < z_opt_end ? std::min(z_opt_end, *cfg.z_max_cm / c::Ldifr) : *cfg.z_max_cm / c::Ldifr;
     dz = std::min(dz, stop_z-z);
     std::printf(" Step %lld\n", iz);
@@ -819,7 +837,7 @@ RunStatus run_simulation(const RunConfig& cfg) {
   while (!stopped) {
     const double wall0 = omp_get_wtime();
     pt = PhaseTimes{};
-    dz = std::min({static_cast<double>(0.02f)*c::focus/Imax, cfg.max_dz_cm}) / c::Ldifr;
+    dz = next_dz();
     const double stop_z = z < z_opt_end ? std::min(z_opt_end, *cfg.z_max_cm / c::Ldifr) : *cfg.z_max_cm / c::Ldifr;
     dz = std::min(dz, stop_z-z);
     std::printf(" Step %lld\n", iz);
@@ -976,6 +994,8 @@ RunStatus run_simulation(const RunConfig& cfg) {
     st.z = z;
     st.z_flag = z_flag;
     st.Imax = Imax;
+    st.ne_peak = ne_peak;
+    st.ne_dz_max = cfg.ne_dz_max_cm2.value_or(0.0);
     st.stage = z < z_opt_end ? 0 : 1;
     st.kw_next = static_cast<int>(kw_next);
     st.kw_hash = kw_hash;
